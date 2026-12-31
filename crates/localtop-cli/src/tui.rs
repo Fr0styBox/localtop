@@ -1,0 +1,1713 @@
+use std::collections::BTreeSet;
+use std::io::{self, Stdout};
+use std::time::{Duration, Instant};
+
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::execute;
+use crossterm::terminal::{
+    disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
+};
+use localtop_core::{
+    CollapsedNode, NodeRole, ProcessIdentity, ProcessState, ReapConfig, ReapOutcome, Snapshot,
+};
+use ratatui::backend::CrosstermBackend;
+use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{
+    Block, BorderType, Borders, Clear, List, ListItem, ListState, Paragraph, Row, Table, Wrap,
+};
+use ratatui::{Frame, Terminal};
+
+use crate::output::{
+    agent_label, fmt_age, fmt_bytes, fmt_opt_bytes, fmt_ports, fmt_wrapper_chain, reason_label,
+    role_label, state_label,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModalState {
+    None,
+    DryRun,
+    ConfirmKillSelected,
+    ConfirmReapOrphans,
+    Help,
+}
+
+#[derive(Debug, Clone)]
+pub enum FlatRow {
+    TreeNode {
+        root_index: usize,
+        depth: usize,
+        has_children: bool,
+        collapsed: bool,
+        node: CollapsedNode,
+    },
+    OrphansHeader {
+        count: usize,
+        reclaimable_bytes: u64,
+    },
+    OrphanItem {
+        node: CollapsedNode,
+    },
+}
+
+pub struct AppState {
+    pub snapshot: Snapshot,
+    pub mock_mode: bool,
+    pub reap_config: ReapConfig,
+    pub collapsed_roots: BTreeSet<u32>,
+    pub selected_row: usize,
+    pub modal: ModalState,
+    pub status_message: Option<String>,
+    pub should_quit: bool,
+    pub interval: Duration,
+    pub last_refresh: Instant,
+    pub refresh_count: u64,
+}
+
+impl AppState {
+    pub fn new(
+        snapshot: Snapshot,
+        mock_mode: bool,
+        reap_config: ReapConfig,
+        interval_ms: u64,
+    ) -> Self {
+        let interval = Duration::from_millis(interval_ms.max(200));
+        Self {
+            snapshot,
+            mock_mode,
+            reap_config,
+            collapsed_roots: BTreeSet::new(),
+            selected_row: 0,
+            modal: ModalState::None,
+            status_message: None,
+            should_quit: false,
+            interval,
+            last_refresh: Instant::now(),
+            refresh_count: 1,
+        }
+    }
+
+    pub fn rows(&self) -> Vec<FlatRow> {
+        let mut items = Vec::new();
+        for (root_index, root) in self.snapshot.trees.iter().enumerate() {
+            let collapsed = self.collapsed_roots.contains(&root.pid);
+            let has_children = !root.children.is_empty();
+            items.push(FlatRow::TreeNode {
+                root_index,
+                depth: 0,
+                has_children,
+                collapsed,
+                node: root.clone(),
+            });
+            if !collapsed {
+                push_children(&mut items, root_index, &root.children, 1);
+            }
+        }
+
+        if !self.snapshot.orphans.is_empty() {
+            let reclaimable = self
+                .snapshot
+                .orphans
+                .iter()
+                .map(|o| o.rss_bytes.saturating_add(o.swap_bytes))
+                .sum();
+            items.push(FlatRow::OrphansHeader {
+                count: self.snapshot.orphans.len(),
+                reclaimable_bytes: reclaimable,
+            });
+            for orphan in &self.snapshot.orphans {
+                items.push(FlatRow::OrphanItem {
+                    node: orphan.clone(),
+                });
+            }
+        }
+
+        items
+    }
+
+    pub fn clamp_selection(&mut self) {
+        let len = self.rows().len();
+        if len == 0 {
+            self.selected_row = 0;
+        } else if self.selected_row >= len {
+            self.selected_row = len - 1;
+        }
+    }
+
+    pub fn move_up(&mut self) {
+        let len = self.rows().len();
+        if len == 0 {
+            self.selected_row = 0;
+            return;
+        }
+        self.selected_row = self.selected_row.saturating_sub(1);
+    }
+
+    pub fn move_down(&mut self) {
+        let len = self.rows().len();
+        if len == 0 {
+            self.selected_row = 0;
+            return;
+        }
+        if self.selected_row + 1 < len {
+            self.selected_row += 1;
+        }
+    }
+
+    pub fn toggle_fold(&mut self) {
+        let rows = self.rows();
+        let Some(row) = rows.get(self.selected_row) else {
+            return;
+        };
+        if let FlatRow::TreeNode { root_index, .. } = row {
+            if let Some(root) = self.snapshot.trees.get(*root_index) {
+                if !root.children.is_empty() && !self.collapsed_roots.remove(&root.pid) {
+                    self.collapsed_roots.insert(root.pid);
+                }
+            }
+        }
+        self.clamp_selection();
+    }
+
+    pub fn selected_node(&self) -> Option<CollapsedNode> {
+        let rows = self.rows();
+        match rows.get(self.selected_row)? {
+            FlatRow::TreeNode { node, .. } => Some(node.clone()),
+            FlatRow::OrphanItem { node, .. } => Some(node.clone()),
+            FlatRow::OrphansHeader { .. } => None,
+        }
+    }
+
+    pub fn dry_run_plan(&self) -> ReapOutcome {
+        let mut cfg = self.reap_config.clone();
+        cfg.apply = false;
+        localtop_core::plan_reap(&self.snapshot, &cfg)
+    }
+
+    pub fn refresh(&mut self) {
+        self.snapshot = if self.mock_mode {
+            localtop_core::collect_mock_snapshot()
+        } else {
+            localtop_core::collect_snapshot(&self.reap_config)
+        };
+        self.refresh_count = self.refresh_count.saturating_add(1);
+        self.last_refresh = Instant::now();
+        self.clamp_selection();
+        self.status_message = Some(format!(
+            "Refreshed ({} trees, {} orphans).",
+            self.snapshot.trees.len(),
+            self.snapshot.orphans.len()
+        ));
+    }
+
+    pub fn execute_reap_orphans(&mut self) {
+        if self.snapshot.orphans.is_empty() {
+            self.status_message = Some("No verified orphans to reap.".to_string());
+            self.modal = ModalState::None;
+            return;
+        }
+
+        if self.mock_mode {
+            let removed_count = self.snapshot.orphans.len();
+            let removed_rss: u64 = self.snapshot.orphans.iter().map(|n| n.rss_bytes).sum();
+            let removed_swap: u64 = self.snapshot.orphans.iter().map(|n| n.swap_bytes).sum();
+            let removed_total = removed_rss.saturating_add(removed_swap);
+            let removed_pids: BTreeSet<u32> = self.snapshot.orphans.iter().map(|n| n.pid).collect();
+
+            self.snapshot.orphans.clear();
+            self.snapshot
+                .ports
+                .retain(|p| !removed_pids.contains(&p.pid));
+            recompute_kpis(&mut self.snapshot);
+            self.clamp_selection();
+            self.status_message = Some(format!(
+                "Mock reap complete: reclaimed {} from {} orphan(s); 0 active sessions harmed.",
+                fmt_bytes(removed_total),
+                removed_count
+            ));
+        } else {
+            let mut apply_cfg = self.reap_config.clone();
+            apply_cfg.apply = true;
+            let outcome = localtop_core::execute_reap(&self.snapshot, &apply_cfg);
+            let msg = format!(
+                "Reap complete: terminated {} | TOCTOU skipped {} | reclaimed {} | errors {}.",
+                outcome.terminated.len(),
+                outcome.skipped_toctou.len(),
+                fmt_bytes(outcome.reclaimed_bytes),
+                outcome.errors.len()
+            );
+            self.snapshot = localtop_core::collect_snapshot(&self.reap_config);
+            self.last_refresh = Instant::now();
+            self.clamp_selection();
+            self.status_message = Some(msg);
+        }
+        self.modal = ModalState::None;
+    }
+
+    pub fn execute_kill_selected(&mut self) {
+        let Some(node) = self.selected_node() else {
+            self.modal = ModalState::None;
+            return;
+        };
+
+        if self.mock_mode {
+            let (removed_rss, removed_swap, removed_pids) = collect_subtree_stats(&node);
+            let removed_total = removed_rss.saturating_add(removed_swap);
+            self.snapshot.orphans.retain(|o| o.pid != node.pid);
+            remove_node_by_pid(&mut self.snapshot.trees, node.pid);
+            self.snapshot
+                .ports
+                .retain(|p| !removed_pids.contains(&p.pid));
+            recompute_kpis(&mut self.snapshot);
+            self.clamp_selection();
+            self.status_message = Some(format!(
+                "Mock kill: removed {} (PID {}), reclaimed {}.",
+                node.display_name,
+                node.pid,
+                fmt_bytes(removed_total)
+            ));
+        } else {
+            let mut targets = Vec::new();
+            collect_identities(&node, &mut targets);
+            let excluded: Vec<String> = self
+                .snapshot
+                .protected
+                .iter()
+                .map(|p| p.name.clone())
+                .collect();
+            let outcome = localtop_core::terminate_tree_checked(&targets, &excluded);
+            let msg = format!(
+                "Kill PID {}: terminated {} | TOCTOU skipped {} | errors {}.",
+                node.pid,
+                outcome.terminated.len(),
+                outcome.skipped_toctou.len(),
+                outcome.errors.len()
+            );
+            self.snapshot = localtop_core::collect_snapshot(&self.reap_config);
+            self.last_refresh = Instant::now();
+            self.clamp_selection();
+            self.status_message = Some(msg);
+        }
+        self.modal = ModalState::None;
+    }
+
+    pub fn handle_key(&mut self, key: KeyEvent) {
+        if key.kind == KeyEventKind::Release {
+            return;
+        }
+        if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            self.should_quit = true;
+            return;
+        }
+
+        match self.modal {
+            ModalState::None => match key.code {
+                KeyCode::Char('q') => self.should_quit = true,
+                KeyCode::Up | KeyCode::Char('k') => self.move_up(),
+                KeyCode::Down | KeyCode::Char('j') => self.move_down(),
+                KeyCode::Enter | KeyCode::Char(' ') | KeyCode::Left | KeyCode::Right => {
+                    self.toggle_fold()
+                }
+                KeyCode::Char('d') => self.modal = ModalState::DryRun,
+                KeyCode::Char('x') => {
+                    if self.selected_node().is_some() {
+                        self.modal = ModalState::ConfirmKillSelected;
+                    } else {
+                        self.status_message =
+                            Some("Select a tree or orphan row first.".to_string());
+                    }
+                }
+                KeyCode::Char('X') => {
+                    if self.snapshot.orphans.is_empty() {
+                        self.status_message = Some("No verified orphans to reap.".to_string());
+                    } else {
+                        self.modal = ModalState::ConfirmReapOrphans;
+                    }
+                }
+                KeyCode::Char('?') => self.modal = ModalState::Help,
+                KeyCode::Char('r') => self.refresh(),
+                _ => {}
+            },
+            ModalState::DryRun | ModalState::Help => match key.code {
+                KeyCode::Esc
+                | KeyCode::Enter
+                | KeyCode::Char('q')
+                | KeyCode::Char('d')
+                | KeyCode::Char('?') => self.modal = ModalState::None,
+                KeyCode::Char('X') if self.modal == ModalState::DryRun => {
+                    if !self.snapshot.orphans.is_empty() {
+                        self.modal = ModalState::ConfirmReapOrphans;
+                    }
+                }
+                _ => {}
+            },
+            ModalState::ConfirmKillSelected => match key.code {
+                KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                    self.execute_kill_selected();
+                }
+                KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Char('q') => {
+                    self.modal = ModalState::None;
+                }
+                _ => {}
+            },
+            ModalState::ConfirmReapOrphans => match key.code {
+                KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                    self.execute_reap_orphans();
+                }
+                KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Char('q') => {
+                    self.modal = ModalState::None;
+                }
+                _ => {}
+            },
+        }
+    }
+}
+
+fn push_children(
+    out: &mut Vec<FlatRow>,
+    root_index: usize,
+    children: &[CollapsedNode],
+    depth: usize,
+) {
+    for child in children {
+        out.push(FlatRow::TreeNode {
+            root_index,
+            depth,
+            has_children: !child.children.is_empty(),
+            collapsed: false,
+            node: child.clone(),
+        });
+        if !child.children.is_empty() {
+            push_children(out, root_index, &child.children, depth + 1);
+        }
+    }
+}
+
+fn collect_identities(node: &CollapsedNode, out: &mut Vec<ProcessIdentity>) {
+    out.push(ProcessIdentity {
+        pid: node.pid,
+        creation_time_raw: node.creation_time_raw,
+    });
+    for child in &node.children {
+        collect_identities(child, out);
+    }
+}
+
+fn collect_subtree_stats(node: &CollapsedNode) -> (u64, u64, BTreeSet<u32>) {
+    let mut rss = node.rss_bytes;
+    let mut swap = node.swap_bytes;
+    let mut pids = BTreeSet::new();
+    pids.insert(node.pid);
+    for wp in &node.wrapper_pids {
+        pids.insert(*wp);
+    }
+    for child in &node.children {
+        let (cr, cs, cp) = collect_subtree_stats(child);
+        rss = rss.saturating_add(cr);
+        swap = swap.saturating_add(cs);
+        pids.extend(cp);
+    }
+    (rss, swap, pids)
+}
+
+fn remove_node_by_pid(nodes: &mut Vec<CollapsedNode>, target_pid: u32) {
+    nodes.retain(|n| n.pid != target_pid);
+    for node in nodes.iter_mut() {
+        remove_node_by_pid(&mut node.children, target_pid);
+    }
+}
+
+fn accumulate_tree_kpis(
+    node: &CollapsedNode,
+    rss: &mut u64,
+    swap: &mut u64,
+    active_mcp: &mut usize,
+    dup_mcp: &mut usize,
+    vmmem: &mut u64,
+) {
+    *rss = rss.saturating_add(node.rss_bytes);
+    *swap = swap.saturating_add(node.swap_bytes);
+    if node.role == NodeRole::WslVm {
+        *vmmem = vmmem.saturating_add(node.rss_bytes.saturating_add(node.swap_bytes));
+    }
+    if node.role == NodeRole::McpServer {
+        match node.state {
+            ProcessState::Active => *active_mcp += 1,
+            ProcessState::Duplicate => *dup_mcp += 1,
+            ProcessState::Orphan => {}
+        }
+    }
+    for child in &node.children {
+        accumulate_tree_kpis(child, rss, swap, active_mcp, dup_mcp, vmmem);
+    }
+}
+
+fn recompute_kpis(snapshot: &mut Snapshot) {
+    let mut rss = 0u64;
+    let mut swap = 0u64;
+    let mut active_mcp = 0usize;
+    let mut dup_mcp = 0usize;
+    let mut vmmem = 0u64;
+    for root in &snapshot.trees {
+        accumulate_tree_kpis(
+            root,
+            &mut rss,
+            &mut swap,
+            &mut active_mcp,
+            &mut dup_mcp,
+            &mut vmmem,
+        );
+    }
+    let mut orphan_reclaim = 0u64;
+    for orphan in &snapshot.orphans {
+        let total = orphan.rss_bytes.saturating_add(orphan.swap_bytes);
+        rss = rss.saturating_add(orphan.rss_bytes);
+        swap = swap.saturating_add(orphan.swap_bytes);
+        orphan_reclaim = orphan_reclaim.saturating_add(total);
+    }
+    let exposed = snapshot.ports.iter().filter(|p| p.exposed).count();
+    let local = snapshot.ports.len().saturating_sub(exposed);
+
+    snapshot.kpis.total_ai_rss_bytes = rss;
+    snapshot.kpis.total_ai_swap_bytes = swap;
+    snapshot.kpis.active_mcp_count = active_mcp;
+    snapshot.kpis.duplicate_mcp_count = dup_mcp;
+    snapshot.kpis.orphan_mcp_count = snapshot.orphans.len();
+    snapshot.kpis.orphan_reclaimable_bytes = orphan_reclaim;
+    snapshot.kpis.local_ports_count = local;
+    snapshot.kpis.exposed_ports_count = exposed;
+    snapshot.kpis.wsl_vmmem_bytes = vmmem;
+}
+
+/// Pure render function for both live terminal frames and `TestBackend` snapshot tests.
+pub fn render_frame(f: &mut Frame, app: &AppState) {
+    let area = f.area();
+    if area.width < 20 || area.height < 10 {
+        let msg = Paragraph::new("Terminal too small (min 80x24)");
+        f.render_widget(msg, area);
+        return;
+    }
+
+    let footer_height = if app.status_message.is_some() { 2 } else { 1 };
+    let sections = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(3),
+            Constraint::Min(8),
+            Constraint::Length(footer_height),
+        ])
+        .split(area);
+
+    render_kpi_bar(f, sections[0], app);
+
+    let left_pct = if area.width >= 100 { 60 } else { 55 };
+    let panes = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Percentage(left_pct),
+            Constraint::Percentage(100 - left_pct),
+        ])
+        .split(sections[1]);
+
+    render_left_tree(f, panes[0], app);
+
+    let right_panes = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Percentage(44), Constraint::Percentage(56)])
+        .split(panes[1]);
+
+    render_ports_pane(f, right_panes[0], app);
+    render_gpu_pane(f, right_panes[1], app);
+    render_footer(f, sections[2], app);
+
+    match app.modal {
+        ModalState::None => {}
+        ModalState::DryRun => render_dry_run_modal(f, area, app),
+        ModalState::ConfirmKillSelected => render_confirm_kill_modal(f, area, app),
+        ModalState::ConfirmReapOrphans => render_confirm_reap_modal(f, area, app),
+        ModalState::Help => render_help_modal(f, area),
+    }
+}
+
+fn render_kpi_bar(f: &mut Frame, area: Rect, app: &AppState) {
+    let cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Percentage(25),
+            Constraint::Percentage(25),
+            Constraint::Percentage(25),
+            Constraint::Percentage(25),
+        ])
+        .split(area);
+
+    let k = &app.snapshot.kpis;
+    let total_ai = k.total_ai_rss_bytes.saturating_add(k.total_ai_swap_bytes);
+
+    let ram_val = if area.width >= 104 {
+        format!(
+            "{} ({}/{})",
+            fmt_bytes(total_ai),
+            fmt_bytes(k.total_ai_rss_bytes),
+            fmt_bytes(k.total_ai_swap_bytes)
+        )
+    } else {
+        fmt_bytes(total_ai)
+    };
+    render_card(
+        f,
+        cols[0],
+        "RAM+Swap AI",
+        ram_val,
+        Style::default()
+            .fg(Color::Cyan)
+            .add_modifier(Modifier::BOLD),
+    );
+
+    let mcp_val = if k.duplicate_mcp_count > 0 && area.width >= 104 {
+        format!(
+            "{}a/{}d/{}o",
+            k.active_mcp_count, k.duplicate_mcp_count, k.orphan_mcp_count
+        )
+    } else {
+        format!("{} act / {} orph", k.active_mcp_count, k.orphan_mcp_count)
+    };
+    let mcp_style = if k.orphan_mcp_count > 0 {
+        Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)
+    } else {
+        Style::default()
+            .fg(Color::Green)
+            .add_modifier(Modifier::BOLD)
+    };
+    render_card(f, cols[1], "MCP Active/Orphans", mcp_val, mcp_style);
+
+    let ports_val = format!(
+        "{} loc / {} exp",
+        k.local_ports_count, k.exposed_ports_count
+    );
+    let ports_style = if k.exposed_ports_count > 0 {
+        Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)
+    } else {
+        Style::default()
+            .fg(Color::Green)
+            .add_modifier(Modifier::BOLD)
+    };
+    render_card(f, cols[2], "Ports Local/Exposed", ports_val, ports_style);
+
+    let vram_base = match (k.vram_used_bytes, k.vram_total_bytes) {
+        (Some(u), Some(t)) => format!("{}/{}", fmt_bytes(u), fmt_bytes(t)),
+        (Some(u), None) => format!("{}/—", fmt_bytes(u)),
+        (None, Some(t)) => format!("—/{}", fmt_bytes(t)),
+        (None, None) => "—".to_string(),
+    };
+    let vram_val = if k.wddm_spill_alert && k.stuck_vram_alert {
+        format!("{vram_base} !")
+    } else if k.wddm_spill_alert {
+        format!("{vram_base} SPILL")
+    } else if k.stuck_vram_alert {
+        format!("{vram_base} STUCK")
+    } else {
+        vram_base
+    };
+    let vram_style = if k.wddm_spill_alert || k.stuck_vram_alert {
+        Style::default()
+            .fg(Color::Yellow)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default()
+            .fg(Color::White)
+            .add_modifier(Modifier::BOLD)
+    };
+    render_card(f, cols[3], "VRAM/WDDM", vram_val, vram_style);
+}
+
+fn render_card(f: &mut Frame, area: Rect, title: &str, value: String, style: Style) {
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .title(Span::styled(
+            format!(" {title} "),
+            Style::default().fg(Color::Gray),
+        ));
+    let para = Paragraph::new(Line::from(Span::styled(value, style)))
+        .block(block)
+        .alignment(Alignment::Center);
+    f.render_widget(para, area);
+}
+
+fn render_left_tree(f: &mut Frame, area: Rect, app: &AppState) {
+    let mode_tag = if app.mock_mode { " [MOCK]" } else { " [LIVE]" };
+    let title = format!(" Agent & MCP Tree{mode_tag} ");
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .title(Span::styled(
+            title,
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        ));
+
+    let rows = app.rows();
+    let list_items: Vec<ListItem> = if rows.is_empty() {
+        vec![ListItem::new(Line::from(Span::styled(
+            "No active AI agents or orphan MCP processes detected.",
+            Style::default().fg(Color::DarkGray),
+        )))]
+    } else {
+        rows.iter()
+            .map(|row| match row {
+                FlatRow::TreeNode {
+                    depth,
+                    has_children,
+                    collapsed,
+                    node,
+                    ..
+                } => {
+                    let indent = "  ".repeat(*depth);
+                    let marker = if *has_children {
+                        if *collapsed {
+                            "▸ "
+                        } else {
+                            "▾ "
+                        }
+                    } else if *depth > 0 {
+                        "└ "
+                    } else {
+                        "• "
+                    };
+                    let state_color = match node.state {
+                        ProcessState::Active => Color::Green,
+                        ProcessState::Duplicate => Color::Yellow,
+                        ProcessState::Orphan => Color::Red,
+                    };
+                    let total_mem = node.rss_bytes.saturating_add(node.swap_bytes);
+                    let mut spans = vec![
+                        Span::raw(format!("{indent}{marker}")),
+                        Span::styled(
+                            node.display_name.clone(),
+                            Style::default()
+                                .fg(if node.role == NodeRole::WslVm {
+                                    Color::Magenta
+                                } else {
+                                    Color::White
+                                })
+                                .add_modifier(if *depth == 0 {
+                                    Modifier::BOLD
+                                } else {
+                                    Modifier::empty()
+                                }),
+                        ),
+                        Span::raw(" "),
+                        Span::styled(fmt_bytes(total_mem), Style::default().fg(Color::Cyan)),
+                    ];
+                    if !node.wrapper_chain.is_empty() && area.width >= 100 {
+                        spans.push(Span::styled(
+                            format!(" [{}]", fmt_wrapper_chain(&node.wrapper_chain)),
+                            Style::default().fg(Color::DarkGray),
+                        ));
+                    }
+                    if !node.ports.is_empty() {
+                        spans.push(Span::styled(
+                            format!(" {}", fmt_ports(&node.ports)),
+                            Style::default().fg(Color::Blue),
+                        ));
+                    }
+                    if node.role == NodeRole::WslVm {
+                        spans.push(Span::styled(
+                            " WSL2",
+                            Style::default()
+                                .fg(Color::Magenta)
+                                .add_modifier(Modifier::BOLD),
+                        ));
+                    }
+                    spans.push(Span::styled(
+                        format!(" {}", state_label(node.state)),
+                        Style::default().fg(state_color),
+                    ));
+                    ListItem::new(Line::from(spans))
+                }
+                FlatRow::OrphansHeader {
+                    count,
+                    reclaimable_bytes,
+                } => ListItem::new(Line::from(vec![Span::styled(
+                    format!(
+                        "── ORPHANS ({count}) — reclaimable {} ──",
+                        fmt_bytes(*reclaimable_bytes)
+                    ),
+                    Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                )])),
+                FlatRow::OrphanItem { node, .. } => {
+                    let total_mem = node.rss_bytes.saturating_add(node.swap_bytes);
+                    let mut spans = vec![
+                        Span::styled("  ! ", Style::default().fg(Color::Red)),
+                        Span::styled(
+                            node.display_name.clone(),
+                            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                        ),
+                        Span::raw(format!(" ({}) ", agent_label(node.agent))),
+                        Span::styled(fmt_bytes(total_mem), Style::default().fg(Color::Yellow)),
+                        Span::styled(
+                            format!(" {}", fmt_age(node.age_secs)),
+                            Style::default().fg(Color::DarkGray),
+                        ),
+                    ];
+                    if !node.wrapper_chain.is_empty() && area.width >= 100 {
+                        spans.push(Span::styled(
+                            format!(" [{}]", fmt_wrapper_chain(&node.wrapper_chain)),
+                            Style::default().fg(Color::DarkGray),
+                        ));
+                    }
+                    if !node.ports.is_empty() {
+                        spans.push(Span::styled(
+                            format!(" {}", fmt_ports(&node.ports)),
+                            Style::default().fg(Color::Red),
+                        ));
+                    }
+                    ListItem::new(Line::from(spans))
+                }
+            })
+            .collect()
+    };
+
+    let list = List::new(list_items)
+        .block(block)
+        .highlight_style(
+            Style::default()
+                .bg(Color::DarkGray)
+                .add_modifier(Modifier::BOLD),
+        )
+        .highlight_symbol("▶ ");
+
+    let mut state = ListState::default();
+    if !rows.is_empty() {
+        state.select(Some(app.selected_row.min(rows.len() - 1)));
+    }
+    f.render_stateful_widget(list, area, &mut state);
+}
+
+fn render_ports_pane(f: &mut Frame, area: Rect, app: &AppState) {
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .title(Span::styled(
+            " Listening Ports ",
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        ));
+
+    if app.snapshot.ports.is_empty() {
+        let empty = Paragraph::new("No listening ports detected.")
+            .block(block)
+            .style(Style::default().fg(Color::DarkGray));
+        f.render_widget(empty, area);
+        return;
+    }
+
+    let header = Row::new(vec!["Bind", "Port", "Proc", "Flag"]).style(
+        Style::default()
+            .fg(Color::Gray)
+            .add_modifier(Modifier::BOLD),
+    );
+
+    let table_rows: Vec<Row> = app
+        .snapshot
+        .ports
+        .iter()
+        .map(|p| {
+            let style = if p.exposed {
+                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(Color::Green)
+            };
+            let flag = if p.exposed { "EXPOSED" } else { "local" };
+            Row::new(vec![
+                p.local_addr.clone(),
+                p.port.to_string(),
+                p.process_name.clone(),
+                flag.to_string(),
+            ])
+            .style(style)
+        })
+        .collect();
+
+    let widths = [
+        Constraint::Percentage(34),
+        Constraint::Length(6),
+        Constraint::Percentage(36),
+        Constraint::Length(8),
+    ];
+
+    let table = Table::new(table_rows, widths).header(header).block(block);
+    f.render_widget(table, area);
+}
+
+fn render_gpu_pane(f: &mut Frame, area: Rect, app: &AppState) {
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .title(Span::styled(
+            " GPU & Ollama ",
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        ));
+
+    let mut lines: Vec<Line> = Vec::new();
+    let gpu = &app.snapshot.gpu;
+
+    if gpu.devices.is_empty() {
+        lines.push(Line::from(vec![
+            Span::styled("GPU: ", Style::default().fg(Color::Gray)),
+            Span::styled("VRAM — (unavailable)", Style::default().fg(Color::DarkGray)),
+        ]));
+    } else {
+        for dev in &gpu.devices {
+            let vram = format!(
+                "{} / {}",
+                fmt_opt_bytes(dev.used_vram_bytes),
+                fmt_opt_bytes(dev.total_vram_bytes)
+            );
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!("{} ", dev.name),
+                    Style::default()
+                        .fg(Color::White)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!("[{}] ", dev.backend),
+                    Style::default().fg(Color::DarkGray),
+                ),
+            ]));
+            let mut detail = format!("  VRAM: {vram}");
+            if let Some(util) = dev.utilization_pct {
+                detail.push_str(&format!("  {util}%"));
+            }
+            if let Some(temp) = dev.temperature_c {
+                detail.push_str(&format!("  {temp}°C"));
+            }
+            lines.push(Line::from(Span::styled(
+                detail,
+                Style::default().fg(Color::Cyan),
+            )));
+            if let Some(note) = &dev.honesty_note {
+                lines.push(Line::from(Span::styled(
+                    format!("  Note: {note}"),
+                    Style::default().fg(Color::DarkGray),
+                )));
+            }
+        }
+    }
+
+    let spill_count = gpu.per_process.iter().filter(|p| p.wddm_spill).count();
+    if spill_count > 0 || app.snapshot.kpis.wddm_spill_alert {
+        lines.push(Line::from(vec![Span::styled(
+            format!(
+                "  ! WDDM SPILL: {} ({spill_count} proc)",
+                fmt_bytes(app.snapshot.kpis.wddm_spill_bytes)
+            ),
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        )]));
+    }
+
+    lines.push(Line::from(""));
+    if !gpu.ollama_reachable {
+        lines.push(Line::from(Span::styled(
+            "Ollama: unreachable (:11434)",
+            Style::default().fg(Color::DarkGray),
+        )));
+    } else if gpu.ollama_models.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "Ollama: idle (0 models loaded)",
+            Style::default().fg(Color::Green),
+        )));
+    } else {
+        for model in &gpu.ollama_models {
+            let mut spans = vec![
+                Span::styled(
+                    format!("• {} ", model.name),
+                    Style::default()
+                        .fg(Color::White)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!(
+                        "{} ({:.0}% GPU)",
+                        fmt_bytes(model.size_vram_bytes),
+                        model.gpu_pct
+                    ),
+                    Style::default().fg(Color::Cyan),
+                ),
+            ];
+            if model.stuck_vram {
+                spans.push(Span::styled(
+                    " STUCK-VRAM",
+                    Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                ));
+            }
+            lines.push(Line::from(spans));
+        }
+    }
+
+    if let Some(first_warn) = app.snapshot.warnings.first() {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            format!("! {first_warn}"),
+            Style::default().fg(Color::Yellow),
+        )));
+    }
+
+    let para = Paragraph::new(lines).block(block).wrap(Wrap { trim: true });
+    f.render_widget(para, area);
+}
+
+fn render_footer(f: &mut Frame, area: Rect, app: &AppState) {
+    let legend = if area.width >= 106 {
+        " ↑↓/j/k:Select  Enter/Space:Fold  d:Dry-run  x:Kill tree  X:Reap orphans  ?:Safety  r:Refresh  q:Quit "
+    } else {
+        " j/k:Sel  Enter:Fold  d:Dry  x:Kill  X:Reap  ?:Help  r:Ref  q:Quit "
+    };
+
+    if let Some(msg) = &app.status_message {
+        let rows = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(1), Constraint::Length(1)])
+            .split(area);
+        f.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                msg.clone(),
+                Style::default()
+                    .fg(Color::Green)
+                    .add_modifier(Modifier::BOLD),
+            ))),
+            rows[0],
+        );
+        f.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                legend,
+                Style::default().bg(Color::DarkGray).fg(Color::White),
+            ))),
+            rows[1],
+        );
+    } else {
+        f.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                legend,
+                Style::default().bg(Color::DarkGray).fg(Color::White),
+            ))),
+            area,
+        );
+    }
+}
+
+fn centered_rect(area: Rect, pct_x: u16, pct_y: u16) -> Rect {
+    let w = ((u32::from(area.width) * u32::from(pct_x)) / 100)
+        .max(40)
+        .min(u32::from(area.width)) as u16;
+    let h = ((u32::from(area.height) * u32::from(pct_y)) / 100)
+        .max(10)
+        .min(u32::from(area.height)) as u16;
+    let x = area.x.saturating_add(area.width.saturating_sub(w) / 2);
+    let y = area.y.saturating_add(area.height.saturating_sub(h) / 2);
+    Rect::new(x, y, w, h)
+}
+
+fn render_dry_run_modal(f: &mut Frame, area: Rect, app: &AppState) {
+    let popup = centered_rect(area, 86, 80);
+    f.render_widget(Clear, popup);
+
+    let plan = app.dry_run_plan();
+    let mut lines: Vec<Line> = vec![
+        Line::from(vec![Span::styled(
+            format!(
+                "Candidates: {}  |  Reclaimable: {}  |  Protected: {}",
+                plan.candidates.len(),
+                fmt_bytes(plan.reclaimed_bytes),
+                plan.protected.len()
+            ),
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        )]),
+        Line::from(""),
+        Line::from(Span::styled(
+            "ORPHAN CANDIDATES (origin proof):",
+            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+        )),
+    ];
+
+    if plan.candidates.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "  (none eligible)",
+            Style::default().fg(Color::DarkGray),
+        )));
+    } else {
+        for cand in plan.candidates.iter().take(6) {
+            let proof = if cand.evidence.is_empty() {
+                "verified orphan".to_string()
+            } else {
+                cand.evidence.join(", ")
+            };
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!("  PID {} {} ", cand.identity.pid, cand.display_name),
+                    Style::default().fg(Color::Red),
+                ),
+                Span::styled(
+                    format!(
+                        "{} ",
+                        fmt_bytes(cand.rss_bytes.saturating_add(cand.swap_bytes))
+                    ),
+                    Style::default().fg(Color::Yellow),
+                ),
+                Span::styled(proof, Style::default().fg(Color::Gray)),
+            ]));
+        }
+    }
+
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "PROTECTED (never touched):",
+        Style::default()
+            .fg(Color::Green)
+            .add_modifier(Modifier::BOLD),
+    )));
+    for p in plan.protected.iter().take(6) {
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!("  [PROTECTED] {} (PID {}) — ", p.name, p.pid),
+                Style::default().fg(Color::Green),
+            ),
+            Span::styled(reason_label(&p.reason), Style::default().fg(Color::Gray)),
+        ]));
+    }
+
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "[X] Proceed to reap confirmation    [Esc/d] Close",
+        Style::default().fg(Color::Cyan),
+    )));
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Double)
+        .title(Span::styled(
+            " Dry-Run Reap Plan (Fail-Closed) ",
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ));
+    f.render_widget(
+        Paragraph::new(lines).block(block).wrap(Wrap { trim: true }),
+        popup,
+    );
+}
+
+fn render_confirm_kill_modal(f: &mut Frame, area: Rect, app: &AppState) {
+    let popup = centered_rect(area, 72, 48);
+    f.render_widget(Clear, popup);
+
+    let lines = if let Some(node) = app.selected_node() {
+        let total = node.rss_bytes.saturating_add(node.swap_bytes);
+        let mode = if app.mock_mode {
+            "MOCK (simulated)"
+        } else {
+            "LIVE (anti-TOCTOU terminate_tree_checked)"
+        };
+        vec![
+            Line::from(Span::styled(
+                format!("Target: {} (PID {})", node.display_name, node.pid),
+                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+            )),
+            Line::from(format!(
+                "Agent: {}  |  Role: {}  |  RAM+Swap: {}",
+                agent_label(node.agent),
+                role_label(node.role),
+                fmt_bytes(total)
+            )),
+            Line::from(format!(
+                "Wrappers: {}",
+                fmt_wrapper_chain(&node.wrapper_chain)
+            )),
+            Line::from(format!(
+                "Children: {}  |  Mode: {mode}",
+                node.children.len()
+            )),
+            Line::from(""),
+            Line::from(Span::styled(
+                "Identity (pid, creation_time_raw) is re-verified before termination.",
+                Style::default().fg(Color::Gray),
+            )),
+            Line::from(""),
+            Line::from(Span::styled(
+                "[y] Confirm terminate    [Esc/n] Cancel",
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            )),
+        ]
+    } else {
+        vec![Line::from("No row selected. Press [Esc] to close.")]
+    };
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Double)
+        .title(Span::styled(
+            " Confirm Terminate Selected ",
+            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+        ));
+    f.render_widget(
+        Paragraph::new(lines).block(block).wrap(Wrap { trim: true }),
+        popup,
+    );
+}
+
+fn render_confirm_reap_modal(f: &mut Frame, area: Rect, app: &AppState) {
+    let popup = centered_rect(area, 72, 48);
+    f.render_widget(Clear, popup);
+
+    let count = app.snapshot.orphans.len();
+    let reclaimable: u64 = app
+        .snapshot
+        .orphans
+        .iter()
+        .map(|o| o.rss_bytes.saturating_add(o.swap_bytes))
+        .sum();
+    let mode = if app.mock_mode {
+        "MOCK (updates KPIs without killing real PIDs)"
+    } else {
+        "LIVE (execute_reap with anti-TOCTOU checks)"
+    };
+
+    let lines = vec![
+        Line::from(Span::styled(
+            format!(
+                "Reap {count} verified orphan MCP process(es) (~{} reclaimable)?",
+                fmt_bytes(reclaimable)
+            ),
+            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+        )),
+        Line::from(format!("Mode: {mode}")),
+        Line::from(format!(
+            "Min age gate: {}s  |  Active sessions protected: {}",
+            app.reap_config.min_age_secs,
+            app.snapshot.trees.len()
+        )),
+        Line::from(""),
+        Line::from(Span::styled(
+            "Re-checks (pid, creation_time_raw) & immutable exclusions per PID.",
+            Style::default().fg(Color::Green),
+        )),
+        Line::from(""),
+        Line::from(Span::styled(
+            "[y] Reap verified orphans    [Esc/n] Cancel",
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        )),
+    ];
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Double)
+        .title(Span::styled(
+            " Confirm Reap Verified ORPHANS ",
+            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+        ));
+    f.render_widget(
+        Paragraph::new(lines).block(block).wrap(Wrap { trim: true }),
+        popup,
+    );
+}
+
+fn render_help_modal(f: &mut Frame, area: Rect) {
+    let popup = centered_rect(area, 82, 74);
+    f.render_widget(Clear, popup);
+
+    let lines = vec![
+        Line::from(Span::styled(
+            "Fail-Closed Safety Contract:",
+            Style::default()
+                .fg(Color::Green)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from("  1. Inverted ownership: live sessions & valid descendants protected first."),
+        Line::from("  2. Immutable exclusions: editors, browsers, DBs, Docker, Ollama, WSL2."),
+        Line::from("  3. Access-denied (vm_read_denied) processes are ALWAYS protected."),
+        Line::from("  4. Orphan requires: dead/reparented parent + MCP signature + min age."),
+        Line::from("  5. Double-snapshot confirms identical (pid, creation_time_raw)."),
+        Line::from("  6. Anti-TOCTOU re-queries identity immediately before kill."),
+        Line::from("  7. Unavailable GPU VRAM (e.g. macOS) renders '—', never '0 MB'."),
+        Line::from(""),
+        Line::from(Span::styled(
+            "Keybinds:",
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from("  ↑/↓ or j/k : move selection     Enter/Space/←/→ : fold/unfold root"),
+        Line::from("  d : dry-run proof modal         x : kill selected tree (confirm)"),
+        Line::from("  X : reap verified ORPHANS       r : refresh   ? : help   q : quit"),
+        Line::from(""),
+        Line::from(Span::styled(
+            "[Esc/?] Close",
+            Style::default().fg(Color::Cyan),
+        )),
+    ];
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Double)
+        .title(Span::styled(
+            " Safety Contract & Keybinds ",
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        ));
+    f.render_widget(
+        Paragraph::new(lines).block(block).wrap(Wrap { trim: true }),
+        popup,
+    );
+}
+
+struct TerminalGuard {
+    terminal: Terminal<CrosstermBackend<Stdout>>,
+}
+
+impl TerminalGuard {
+    fn init() -> io::Result<Self> {
+        enable_raw_mode()?;
+        let mut stdout = io::stdout();
+        execute!(stdout, EnterAlternateScreen)?;
+        let backend = CrosstermBackend::new(stdout);
+        let mut terminal = Terminal::new(backend)?;
+        terminal.clear()?;
+        Ok(Self { terminal })
+    }
+}
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        let _ = disable_raw_mode();
+        let _ = execute!(self.terminal.backend_mut(), LeaveAlternateScreen);
+        let _ = self.terminal.show_cursor();
+    }
+}
+
+fn install_panic_hook() {
+    let original = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let _ = disable_raw_mode();
+        let mut stdout = io::stdout();
+        let _ = execute!(stdout, LeaveAlternateScreen);
+        original(info);
+    }));
+}
+
+pub fn run_tui(mock_mode: bool, interval_ms: u64, min_age_secs: u64) -> io::Result<()> {
+    install_panic_hook();
+
+    let reap_config = ReapConfig {
+        min_age_secs,
+        ..ReapConfig::default()
+    };
+    let snapshot = if mock_mode {
+        localtop_core::collect_mock_snapshot()
+    } else {
+        localtop_core::collect_snapshot(&reap_config)
+    };
+    let mut app = AppState::new(snapshot, mock_mode, reap_config, interval_ms);
+    let mut guard = TerminalGuard::init()?;
+
+    loop {
+        guard.terminal.draw(|f| render_frame(f, &app))?;
+
+        let timeout = app
+            .interval
+            .saturating_sub(app.last_refresh.elapsed())
+            .min(Duration::from_millis(200));
+        if event::poll(timeout)? {
+            if let Event::Key(key) = event::read()? {
+                app.handle_key(key);
+            }
+        }
+
+        if app.should_quit {
+            break;
+        }
+        if !app.mock_mode
+            && app.modal == ModalState::None
+            && app.last_refresh.elapsed() >= app.interval
+        {
+            app.refresh();
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use localtop_core::{
+        AgentKind, GpuDeviceInfo, GpuProcessUsage, GpuSnapshot, KpiSummary, OllamaModelInfo,
+        PortBinding, ProtectedSummary, ProtectionReason, SCHEMA_VERSION,
+    };
+    use ratatui::backend::TestBackend;
+
+    fn test_snapshot(gpu_none: bool) -> Snapshot {
+        let child_mcp = CollapsedNode {
+            pid: 2101,
+            ppid: 2100,
+            creation_time_raw: 1002,
+            display_name: "mcp-server-filesystem".to_string(),
+            agent: AgentKind::ClaudeCode,
+            role: NodeRole::McpServer,
+            state: ProcessState::Active,
+            protection: Some(ProtectionReason::LiveAncestor),
+            evidence: vec!["child of live session".to_string()],
+            rss_bytes: 220 * 1024 * 1024,
+            swap_bytes: 80 * 1024 * 1024,
+            wrapper_pids: vec![2099],
+            wrapper_chain: vec!["cmd.exe".to_string(), "npx".to_string()],
+            age_secs: 900,
+            cmdline_preview: "node mcp-server-filesystem".to_string(),
+            ports: vec![3000],
+            gpu_dedicated_bytes: None,
+            gpu_shared_bytes: None,
+            wddm_spill: false,
+            children: vec![],
+        };
+        let claude_root = CollapsedNode {
+            pid: 2100,
+            ppid: 100,
+            creation_time_raw: 1001,
+            display_name: "claude.exe".to_string(),
+            agent: AgentKind::ClaudeCode,
+            role: NodeRole::AgentRoot,
+            state: ProcessState::Active,
+            protection: Some(ProtectionReason::LiveAncestor),
+            evidence: vec!["active session".to_string()],
+            rss_bytes: 480 * 1024 * 1024,
+            swap_bytes: 120 * 1024 * 1024,
+            wrapper_pids: vec![],
+            wrapper_chain: vec![],
+            age_secs: 1800,
+            cmdline_preview: "claude".to_string(),
+            ports: vec![],
+            gpu_dedicated_bytes: None,
+            gpu_shared_bytes: None,
+            wddm_spill: false,
+            children: vec![child_mcp],
+        };
+        let vmmem = CollapsedNode {
+            pid: 5500,
+            ppid: 4,
+            creation_time_raw: 500,
+            display_name: "vmmemWSL".to_string(),
+            agent: AgentKind::Unknown,
+            role: NodeRole::WslVm,
+            state: ProcessState::Active,
+            protection: Some(ProtectionReason::ImmutableExclusion("vmmemwsl".to_string())),
+            evidence: vec!["WSL2 memory balloon".to_string()],
+            rss_bytes: 2 * 1024 * 1024 * 1024,
+            swap_bytes: 256 * 1024 * 1024,
+            wrapper_pids: vec![],
+            wrapper_chain: vec![],
+            age_secs: 7200,
+            cmdline_preview: "vmmemWSL".to_string(),
+            ports: vec![],
+            gpu_dedicated_bytes: None,
+            gpu_shared_bytes: None,
+            wddm_spill: false,
+            children: vec![],
+        };
+        let orphan = CollapsedNode {
+            pid: 9100,
+            ppid: 9000,
+            creation_time_raw: 2000,
+            display_name: "playwright-mcp".to_string(),
+            agent: AgentKind::Cursor,
+            role: NodeRole::McpServer,
+            state: ProcessState::Orphan,
+            protection: None,
+            evidence: vec![
+                "dead parent PID 9000".to_string(),
+                "MCP signature".to_string(),
+            ],
+            rss_bytes: 512 * 1024 * 1024,
+            swap_bytes: 384 * 1024 * 1024,
+            wrapper_pids: vec![9099],
+            wrapper_chain: vec!["npx".to_string(), "node".to_string()],
+            age_secs: 4200,
+            cmdline_preview: "node playwright-mcp".to_string(),
+            ports: vec![35535],
+            gpu_dedicated_bytes: None,
+            gpu_shared_bytes: None,
+            wddm_spill: false,
+            children: vec![],
+        };
+
+        let gpu = if gpu_none {
+            GpuSnapshot {
+                devices: vec![GpuDeviceInfo {
+                    name: "Apple Silicon".to_string(),
+                    backend: "macos-unified".to_string(),
+                    total_vram_bytes: None,
+                    used_vram_bytes: None,
+                    utilization_pct: None,
+                    temperature_c: None,
+                    honesty_note: Some("Unified memory VRAM unavailable without root.".to_string()),
+                }],
+                per_process: vec![],
+                ollama_reachable: false,
+                ollama_models: vec![],
+                wddm_spill_count: 0,
+                stuck_vram_count: 0,
+            }
+        } else {
+            GpuSnapshot {
+                devices: vec![GpuDeviceInfo {
+                    name: "RTX 5060".to_string(),
+                    backend: "nvml+pdh-wddm".to_string(),
+                    total_vram_bytes: Some(8151 * 1024 * 1024),
+                    used_vram_bytes: Some(6400 * 1024 * 1024),
+                    utilization_pct: Some(72),
+                    temperature_c: Some(66),
+                    honesty_note: Some(
+                        "WDDM PDH may slightly overcount shared surfaces.".to_string(),
+                    ),
+                }],
+                per_process: vec![GpuProcessUsage {
+                    pid: 7700,
+                    dedicated_bytes: Some(5 * 1024 * 1024 * 1024),
+                    shared_bytes: Some(1433 * 1024 * 1024),
+                    wddm_spill: true,
+                }],
+                ollama_reachable: true,
+                ollama_models: vec![
+                    OllamaModelInfo {
+                        name: "qwen3.8:27b".to_string(),
+                        size_bytes: 16 * 1024 * 1024 * 1024,
+                        size_vram_bytes: 6 * 1024 * 1024 * 1024,
+                        size_cpu_bytes: 10 * 1024 * 1024 * 1024,
+                        gpu_pct: 37.5,
+                        expires_at: None,
+                        status: Some("running".to_string()),
+                        stuck_vram: false,
+                        runner_pid: Some(7700),
+                    },
+                    OllamaModelInfo {
+                        name: "llama3.2:8b".to_string(),
+                        size_bytes: 4 * 1024 * 1024 * 1024,
+                        size_vram_bytes: 2 * 1024 * 1024 * 1024,
+                        size_cpu_bytes: 2 * 1024 * 1024 * 1024,
+                        gpu_pct: 50.0,
+                        expires_at: None,
+                        status: Some("Stopping...".to_string()),
+                        stuck_vram: true,
+                        runner_pid: Some(7701),
+                    },
+                ],
+                wddm_spill_count: 1,
+                stuck_vram_count: 1,
+            }
+        };
+
+        Snapshot {
+            schema_version: SCHEMA_VERSION,
+            timestamp_utc: "2026-12-30T12:00:00Z".to_string(),
+            platform: if gpu_none { "macos" } else { "windows" }.to_string(),
+            mock_mode: true,
+            kpis: KpiSummary {
+                total_ai_rss_bytes: 3_260 * 1024 * 1024,
+                total_ai_swap_bytes: 840 * 1024 * 1024,
+                active_mcp_count: 1,
+                duplicate_mcp_count: 0,
+                orphan_mcp_count: 1,
+                orphan_reclaimable_bytes: 896 * 1024 * 1024,
+                local_ports_count: 2,
+                exposed_ports_count: 1,
+                vram_used_bytes: if gpu_none {
+                    None
+                } else {
+                    Some(6400 * 1024 * 1024)
+                },
+                vram_total_bytes: if gpu_none {
+                    None
+                } else {
+                    Some(8151 * 1024 * 1024)
+                },
+                wddm_spill_bytes: if gpu_none { 0 } else { 1433 * 1024 * 1024 },
+                wddm_spill_alert: !gpu_none,
+                stuck_vram_alert: !gpu_none,
+                wsl_vmmem_bytes: 2304 * 1024 * 1024,
+            },
+            trees: vec![claude_root, vmmem],
+            orphans: vec![orphan],
+            protected: vec![
+                ProtectedSummary {
+                    pid: 1001,
+                    name: "Code.exe".to_string(),
+                    reason: ProtectionReason::ImmutableExclusion("code".to_string()),
+                    rss_bytes: 420 * 1024 * 1024,
+                    ports: vec![],
+                },
+                ProtectedSummary {
+                    pid: 1002,
+                    name: "codex-windows-sandbox-service.exe".to_string(),
+                    reason: ProtectionReason::AccessDeniedFailClosed,
+                    rss_bytes: 18 * 1024 * 1024,
+                    ports: vec![],
+                },
+            ],
+            ports: vec![
+                PortBinding {
+                    port: 5173,
+                    local_addr: "127.0.0.1".to_string(),
+                    protocol: "tcp".to_string(),
+                    pid: 3001,
+                    process_name: "node.exe".to_string(),
+                    exposed: false,
+                    owner_state: ProcessState::Active,
+                    agent: AgentKind::Unknown,
+                },
+                PortBinding {
+                    port: 11434,
+                    local_addr: "127.0.0.1".to_string(),
+                    protocol: "tcp".to_string(),
+                    pid: 3002,
+                    process_name: "ollama.exe".to_string(),
+                    exposed: false,
+                    owner_state: ProcessState::Active,
+                    agent: AgentKind::Unknown,
+                },
+                PortBinding {
+                    port: 35535,
+                    local_addr: "0.0.0.0".to_string(),
+                    protocol: "tcp".to_string(),
+                    pid: 9100,
+                    process_name: "playwright-mcp".to_string(),
+                    exposed: true,
+                    owner_state: ProcessState::Orphan,
+                    agent: AgentKind::Cursor,
+                },
+            ],
+            gpu,
+            warnings: if gpu_none {
+                vec![]
+            } else {
+                vec!["WDDM SPILL active (1.4 GiB); exposed 0.0.0.0:35535".to_string()]
+            },
+        }
+    }
+
+    fn buffer_text(terminal: &Terminal<TestBackend>) -> String {
+        let buf = terminal.backend().buffer();
+        let mut out = String::new();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                out.push_str(buf[(x, y)].symbol());
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    #[test]
+    fn renders_all_modals_at_80x24_and_120x35_without_panic() {
+        let modals = [
+            ModalState::None,
+            ModalState::DryRun,
+            ModalState::ConfirmKillSelected,
+            ModalState::ConfirmReapOrphans,
+            ModalState::Help,
+        ];
+        for (w, h) in [(80, 24), (120, 35)] {
+            for modal in modals {
+                let mut app =
+                    AppState::new(test_snapshot(false), true, ReapConfig::default(), 1000);
+                app.modal = modal;
+                let backend = TestBackend::new(w, h);
+                let mut term = Terminal::new(backend).unwrap();
+                term.draw(|f| render_frame(f, &app)).unwrap();
+                let txt = buffer_text(&term);
+                assert!(txt.contains("RAM+Swap AI"), "missing KPI bar at {w}x{h}");
+                match modal {
+                    ModalState::None => {
+                        assert!(
+                            txt.contains("ORPHANS"),
+                            "missing ORPHANS section at {w}x{h}"
+                        );
+                        assert!(
+                            txt.contains("EXPOSED"),
+                            "missing EXPOSED port flag at {w}x{h}"
+                        );
+                        assert!(txt.contains("WDDM SPILL"), "missing WDDM SPILL at {w}x{h}");
+                        assert!(txt.contains("STUCK-VRAM"), "missing STUCK-VRAM at {w}x{h}");
+                    }
+                    ModalState::DryRun => {
+                        assert!(txt.contains("PROTECTED"), "missing PROTECTED at {w}x{h}");
+                    }
+                    ModalState::ConfirmKillSelected => {
+                        assert!(
+                            txt.contains("Confirm Terminate"),
+                            "missing kill modal at {w}x{h}"
+                        );
+                    }
+                    ModalState::ConfirmReapOrphans => {
+                        assert!(txt.contains("Reap"), "missing reap modal at {w}x{h}");
+                    }
+                    ModalState::Help => {
+                        assert!(
+                            txt.contains("Fail-Closed"),
+                            "missing safety contract at {w}x{h}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn renders_em_dash_when_vram_is_none() {
+        let app = AppState::new(test_snapshot(true), true, ReapConfig::default(), 1000);
+        let backend = TestBackend::new(80, 24);
+        let mut term = Terminal::new(backend).unwrap();
+        term.draw(|f| render_frame(f, &app)).unwrap();
+        let txt = buffer_text(&term);
+        assert!(txt.contains('—'), "expected em dash for None VRAM");
+        assert!(
+            txt.contains("VRAM: — / —"),
+            "expected honest 'VRAM: — / —' line in GPU pane, got:\n{txt}"
+        );
+        assert!(!txt.contains("VRAM: 0"));
+        assert!(!txt.contains("0 MB"));
+    }
+
+    #[test]
+    fn fold_and_mock_reap_update_state_and_kpis() {
+        let mut app = AppState::new(test_snapshot(false), true, ReapConfig::default(), 1000);
+        let initial_rows = app.rows().len();
+        app.toggle_fold();
+        assert!(app.rows().len() < initial_rows);
+        app.toggle_fold();
+        assert_eq!(app.rows().len(), initial_rows);
+
+        let ram_before =
+            app.snapshot.kpis.total_ai_rss_bytes + app.snapshot.kpis.total_ai_swap_bytes;
+        app.execute_reap_orphans();
+        let ram_after =
+            app.snapshot.kpis.total_ai_rss_bytes + app.snapshot.kpis.total_ai_swap_bytes;
+        assert_eq!(app.snapshot.orphans.len(), 0);
+        assert_eq!(app.snapshot.kpis.orphan_mcp_count, 0);
+        assert!(ram_after < ram_before);
+        let msg = app.status_message.unwrap();
+        assert!(msg.contains("0 active sessions harmed"));
+    }
+}

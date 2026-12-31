@@ -1,0 +1,105 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            bin: localtop
+            archive: tar.gz
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            bin: localtop
+            archive: tar.gz
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            bin: localtop
+            archive: tar.gz
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            bin: localtop.exe
+            archive: zip
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Install musl tools (Linux)
+        if: matrix.target == 'x86_64-unknown-linux-musl'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+
+      - name: Build release binary
+        run: cargo build --release --locked --target ${{ matrix.target }} -p localtop-cli
+
+      - name: Enforce < 5 MB binary size
+        shell: bash
+        run: |
+          BIN="target/${{ matrix.target }}/release/${{ matrix.bin }}"
+          SIZE=$(wc -c < "$BIN")
+          MAX=$((5 * 1024 * 1024))
+          echo "Binary size: $SIZE bytes (limit: $MAX bytes)"
+          test "$SIZE" -lt "$MAX"
+
+      - name: Package archive (Unix)
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        run: |
+          NAME="localtop-${GITHUB_REF_NAME}-${{ matrix.target }}.tar.gz"
+          mkdir -p dist stage
+          cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" stage/
+          cp README.md LICENSE-MIT LICENSE-APACHE stage/
+          tar -czf "dist/${NAME}" -C stage .
+
+      - name: Package archive (Windows)
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: |
+          $name = "localtop-$env:GITHUB_REF_NAME-${{ matrix.target }}.zip"
+          New-Item -ItemType Directory -Force dist, stage | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/${{ matrix.bin }}" stage/
+          Copy-Item README.md, LICENSE-MIT, LICENSE-APACHE stage/
+          Compress-Archive -Path stage/* -DestinationPath "dist/$name"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.target }}
+          path: dist/*
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd dist
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true

@@ -1,5 +1,275 @@
-use crate::model::RawProcess;
+use crate::model::{ProcessIdentity, RawProcess};
 
+pub mod linux;
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(windows)]
+mod windows;
+
+pub use linux::{
+    is_systemd_user, parse_cmdline_bytes, parse_environ_markers, parse_proc_stat,
+    parse_proc_status_kb, ProcStat,
+};
+
+/// Known agent environment variable marker keys. ONLY key names are ever recorded — never values.
+pub const KNOWN_ENV_MARKERS: &[&str] = &[
+    "CLAUDE_CODE_SESSION_ID",
+    "CLAUDECODE",
+    "CLAUDE_PROJECT_DIR",
+    "CODEX_SESSION_ID",
+    "CODEX_THREAD_ID",
+    "OPENCODE_SESSION_ID",
+];
+
+/// Collect a snapshot of running processes for the current operating system.
 pub fn collect_processes() -> Vec<RawProcess> {
-    Vec::new()
+    #[cfg(windows)]
+    {
+        windows::collect_processes()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::collect_processes()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::collect_processes()
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    {
+        Vec::new()
+    }
+}
+
+/// Re-query the current `(pid, creation_time_raw)` identity for anti-TOCTOU verification.
+pub fn current_process_identity(pid: u32) -> Option<ProcessIdentity> {
+    #[cfg(windows)]
+    {
+        windows::current_process_identity(pid)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::current_process_identity(pid)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::current_process_identity(pid)
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+/// Terminate a single PID using native OS APIs (no shellouts).
+pub fn terminate_pid(pid: u32) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        windows::terminate_pid(pid)
+    }
+    #[cfg(unix)]
+    {
+        terminate_pid_unix(pid)
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = pid;
+        Err("unsupported platform".to_string())
+    }
+}
+
+#[cfg(unix)]
+fn terminate_pid_unix(pid: u32) -> Result<(), String> {
+    if pid <= 1 {
+        return Err(format!("refusing to terminate protected PID {pid}"));
+    }
+    let rc = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(format!(
+            "kill({pid}, SIGTERM) failed: {}",
+            std::io::Error::last_os_error()
+        ))
+    }
+}
+
+/// Extract only allow-listed marker key names from raw `KEY=VALUE` environment entries.
+/// Secret values are NEVER inspected, copied, or returned.
+pub(crate) fn extract_env_markers_from_keys<'a>(
+    keys: impl Iterator<Item = &'a str>,
+) -> Vec<String> {
+    let mut found = Vec::new();
+    for raw_key in keys {
+        let key = raw_key.split('=').next().unwrap_or("");
+        if KNOWN_ENV_MARKERS.contains(&key) && !found.iter().any(|x: &String| x == key) {
+            found.push(key.to_string());
+        }
+    }
+    found.sort();
+    found
+}
+
+/// Sanitize a command line for display and JSON export:
+/// - Redacts user home directories (`C:\Users\<name>`, `/home/<name>`, `/Users/<name>`) to `~`
+/// - Redacts inline secret-like key/value pairs (`API_KEY=`, `TOKEN=`, `SECRET=`, `PASSWORD=`)
+/// - Collapses whitespace and truncates cleanly to ~140 characters on UTF-8 char boundaries
+pub fn sanitize_cmdline_preview(cmdline: &str) -> String {
+    const MAX_CHARS: usize = 140;
+
+    let collapsed: String = cmdline.split_whitespace().collect::<Vec<_>>().join(" ");
+    let home_redacted = redact_home_paths(&collapsed);
+    let secret_redacted = redact_inline_secrets(&home_redacted);
+
+    let char_count = secret_redacted.chars().count();
+    if char_count <= MAX_CHARS {
+        secret_redacted
+    } else {
+        let mut out: String = secret_redacted.chars().take(MAX_CHARS - 3).collect();
+        out.push_str("...");
+        out
+    }
+}
+
+fn redact_home_paths(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+
+    while !rest.is_empty() {
+        let lower = rest.to_ascii_lowercase();
+        let matched = if lower.starts_with("c:\\users\\") || lower.starts_with("c:/users/") {
+            let prefix_len = 9; // len("c:\users\")
+            let after = &rest[prefix_len..];
+            let seg_len = after
+                .find(['\\', '/', ' ', '"', '\'', ';', ','])
+                .unwrap_or(after.len());
+            if seg_len > 0 {
+                out.push('~');
+                rest = &after[seg_len..];
+                true
+            } else {
+                false
+            }
+        } else if rest.starts_with("/home/") {
+            let prefix_len = 6;
+            let after = &rest[prefix_len..];
+            let seg_len = after
+                .find(['/', ' ', '"', '\'', ':', ';', ','])
+                .unwrap_or(after.len());
+            if seg_len > 0 {
+                out.push('~');
+                rest = &after[seg_len..];
+                true
+            } else {
+                false
+            }
+        } else if rest.starts_with("/Users/") {
+            let prefix_len = 7;
+            let after = &rest[prefix_len..];
+            let seg_len = after
+                .find(['/', ' ', '"', '\'', ':', ';', ','])
+                .unwrap_or(after.len());
+            if seg_len > 0 {
+                out.push('~');
+                rest = &after[seg_len..];
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        if !matched {
+            if let Some(ch) = rest.chars().next() {
+                out.push(ch);
+                rest = &rest[ch.len_utf8()..];
+            } else {
+                break;
+            }
+        }
+    }
+
+    out
+}
+
+fn redact_inline_secrets(input: &str) -> String {
+    const SECRET_HINTS: &[&str] = &[
+        "api_key", "apikey", "api-key", "token", "secret", "password", "bearer",
+    ];
+    let mut parts = Vec::new();
+    let mut redact_next = false;
+
+    for token in input.split(' ') {
+        if redact_next {
+            parts.push("<redacted>".to_string());
+            redact_next = false;
+            continue;
+        }
+        let lower = token.to_ascii_lowercase();
+        if let Some(eq_idx) = token.find('=') {
+            let key_lower = &lower[..eq_idx];
+            if SECRET_HINTS.iter().any(|h| key_lower.contains(h)) {
+                parts.push(format!("{}=<redacted>", &token[..eq_idx]));
+                continue;
+            }
+        }
+        if (token.starts_with("--") || token.starts_with('-'))
+            && SECRET_HINTS.iter().any(|h| lower.contains(h))
+        {
+            parts.push(token.to_string());
+            redact_next = true;
+            continue;
+        }
+        parts.push(token.to_string());
+    }
+
+    parts.join(" ")
+}
+
+/// Format the current UTC time as an ISO-8601 timestamp (`YYYY-MM-DDTHH:MM:SSZ`) using pure std.
+pub fn utc_now_iso8601() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    format_unix_secs_iso8601(secs)
+}
+
+/// Convert Unix epoch seconds to UTC ISO-8601 format (`YYYY-MM-DDTHH:MM:SSZ`).
+pub fn format_unix_secs_iso8601(secs: u64) -> String {
+    let days = (secs / 86_400) as i64;
+    let sod = secs % 86_400;
+    let hour = sod / 3_600;
+    let minute = (sod % 3_600) / 60;
+    let second = sod % 60;
+
+    // Howard Hinnant's civil_from_days algorithm.
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+
+    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn utc_epoch_formats_cleanly() {
+        assert_eq!(format_unix_secs_iso8601(0), "1970-01-01T00:00:00Z");
+        assert_eq!(
+            format_unix_secs_iso8601(1_767_096_000),
+            "2025-12-30T12:00:00Z"
+        );
+    }
 }

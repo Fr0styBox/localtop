@@ -1,4 +1,91 @@
-fn main() {
-    let snap = localtop_core::collect_mock_snapshot();
-    println!("{}", serde_json::to_string_pretty(&snap).unwrap());
+mod cli;
+mod output;
+mod tui;
+
+use std::process::ExitCode;
+
+use clap::Parser;
+use localtop_core::ReapConfig;
+
+use crate::cli::{effective_apply, Cli, Commands};
+
+fn run() -> Result<(), Box<dyn std::error::Error>> {
+    let args = Cli::parse();
+
+    if let Some(Commands::Reap {
+        dry_run,
+        apply,
+        min_age,
+        mock,
+        json,
+    }) = args.command
+    {
+        let use_mock = mock || args.mock;
+        let requested_apply = effective_apply(dry_run, apply);
+        let cfg = ReapConfig {
+            min_age_secs: min_age,
+            apply: requested_apply && !use_mock,
+            ..ReapConfig::default()
+        };
+
+        let snapshot = if use_mock {
+            localtop_core::collect_mock_snapshot()
+        } else {
+            localtop_core::collect_snapshot(&cfg)
+        };
+
+        let outcome = if use_mock {
+            if requested_apply {
+                eprintln!("note: --mock never terminates real processes; running in dry-run mode.");
+            }
+            localtop_core::plan_reap(&snapshot, &cfg)
+        } else {
+            localtop_core::execute_reap(&snapshot, &cfg)
+        };
+
+        if json {
+            println!("{}", serde_json::to_string_pretty(&outcome)?);
+        } else {
+            print!("{}", output::render_reap_table(&outcome));
+        }
+        return Ok(());
+    }
+
+    let cfg = ReapConfig {
+        min_age_secs: args.min_age,
+        ..ReapConfig::default()
+    };
+
+    if args.json {
+        let snapshot = if args.mock {
+            localtop_core::collect_mock_snapshot()
+        } else {
+            localtop_core::collect_snapshot(&cfg)
+        };
+        println!("{}", serde_json::to_string_pretty(&snapshot)?);
+        return Ok(());
+    }
+
+    if args.once {
+        let snapshot = if args.mock {
+            localtop_core::collect_mock_snapshot()
+        } else {
+            localtop_core::collect_snapshot(&cfg)
+        };
+        print!("{}", output::render_once_table(&snapshot));
+        return Ok(());
+    }
+
+    tui::run_tui(args.mock, args.interval, args.min_age)?;
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::FAILURE
+        }
+    }
 }
