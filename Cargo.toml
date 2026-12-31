@@ -1,0 +1,17 @@
+[workspace]
+members = ["crates/localtop-core", "crates/localtop-cli"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Cross-platform local AI stack resource monitor and safe orphan MCP reaper"
+repository = "https://github.com/localtop/localtop"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
