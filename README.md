@@ -61,12 +61,10 @@ Wrapper PIDs are displayed for context and excluded from automatic termination. 
 
 ## Install
 
-With Rust and Git installed and access to [jaimecab/localtop](https://github.com/jaimecab/localtop), run:
+With Cargo installed, run:
 
 ```sh
-git clone https://github.com/jaimecab/localtop.git
-cd localtop
-cargo install --locked --path crates/localtop-cli
+cargo install localtop-cli
 localtop --mock
 ```
 
