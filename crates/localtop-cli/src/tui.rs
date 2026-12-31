@@ -775,6 +775,7 @@ fn render_left_tree(f: &mut Frame, area: Rect, app: &AppState) {
         .highlight_style(
             Style::default()
                 .bg(Color::DarkGray)
+                .fg(Color::White)
                 .add_modifier(Modifier::BOLD),
         )
         .highlight_symbol("▶ ");
@@ -784,6 +785,19 @@ fn render_left_tree(f: &mut Frame, area: Rect, app: &AppState) {
         state.select(Some(app.selected_row.min(rows.len() - 1)));
     }
     f.render_stateful_widget(list, area, &mut state);
+    let more = rows
+        .len()
+        .saturating_sub(state.offset() + area.height.saturating_sub(2) as usize);
+    if more > 0 && area.height > 1 {
+        let hint = format!(" \u{2193} {more} more ");
+        let width = Line::raw(&hint).width() as u16;
+        if area.width > width + 2 {
+            f.render_widget(
+                Paragraph::new(hint).style(Style::default().fg(Color::Cyan)),
+                Rect::new(area.right() - width - 2, area.bottom() - 1, width, 1),
+            );
+        }
+    }
 }
 
 fn render_ports_pane(f: &mut Frame, area: Rect, app: &AppState) {
@@ -811,6 +825,8 @@ fn render_ports_pane(f: &mut Frame, area: Rect, app: &AppState) {
             .add_modifier(Modifier::BOLD),
     );
 
+    // Borders, three gaps, IPv4 bind, port and flag occupy 26 cells.
+    let proc_width = area.width.saturating_sub(26);
     let table_rows: Vec<Row> = app
         .snapshot
         .ports
@@ -825,7 +841,16 @@ fn render_ports_pane(f: &mut Frame, area: Rect, app: &AppState) {
             Row::new(vec![
                 p.local_addr.clone(),
                 p.port.to_string(),
-                p.process_name.clone(),
+                {
+                    let mut name = p.process_name.clone();
+                    if Line::raw(&name).width() > proc_width as usize {
+                        while !name.is_empty() && Line::raw(&name).width() >= proc_width as usize {
+                            name.pop();
+                        }
+                        name.push('\u{2026}');
+                    }
+                    name
+                },
                 flag.to_string(),
             ])
             .style(style)
@@ -833,10 +858,10 @@ fn render_ports_pane(f: &mut Frame, area: Rect, app: &AppState) {
         .collect();
 
     let widths = [
-        Constraint::Percentage(34),
-        Constraint::Length(6),
-        Constraint::Percentage(36),
-        Constraint::Length(8),
+        Constraint::Length(9),
+        Constraint::Length(5),
+        Constraint::Length(proc_width),
+        Constraint::Length(7),
     ];
 
     let table = Table::new(table_rows, widths).header(header).block(block);
@@ -894,18 +919,27 @@ fn render_gpu_pane(f: &mut Frame, area: Rect, app: &AppState) {
             )));
             if let Some(note) = &dev.honesty_note {
                 lines.push(Line::from(Span::styled(
-                    format!("  Note: {note}"),
+                    if note.contains("PDH") {
+                        "  PDH may overcount shared surfaces".into()
+                    } else {
+                        format!("  {note}")
+                    },
                     Style::default().fg(Color::DarkGray),
                 )));
             }
         }
     }
 
-    let spill_count = gpu.per_process.iter().filter(|p| p.wddm_spill).count();
-    if spill_count > 0 || app.snapshot.kpis.wddm_spill_alert {
+    let spills: Vec<_> = gpu.per_process.iter().filter(|p| p.wddm_spill).collect();
+    let detail = match spills.as_slice() {
+        [] => String::new(),
+        [p] => format!(" PID {}", p.pid),
+        many => format!(" ({} PIDs)", many.len()),
+    };
+    if !spills.is_empty() || app.snapshot.kpis.wddm_spill_alert {
         lines.push(Line::from(vec![Span::styled(
             format!(
-                "  ! WDDM SPILL: {} ({spill_count} proc)",
+                "  ! WDDM SPILL: {}{detail}",
                 fmt_bytes(app.snapshot.kpis.wddm_spill_bytes)
             ),
             Style::default()
@@ -953,7 +987,9 @@ fn render_gpu_pane(f: &mut Frame, area: Rect, app: &AppState) {
         }
     }
 
-    if let Some(first_warn) = app.snapshot.warnings.first() {
+    if let Some(first_warn) = app.snapshot.warnings.iter().find(|w| {
+        !w.contains("WDDM SPILL") && !w.contains("STUCK-VRAM") && !w.contains("EXPOSED PORT")
+    }) {
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
             format!("! {first_warn}"),

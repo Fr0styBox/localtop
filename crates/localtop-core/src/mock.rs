@@ -320,19 +320,19 @@ pub fn build_mock_snapshot() -> Snapshot {
             18192,
             18120,
             base_ct + 390,
-            "mcp-sqlite (python.exe)",
+            "mcp-remote",
             AgentKind::OpenCode,
             NodeRole::McpServer,
             ProcessState::Active,
             Some(ProtectionReason::LiveAncestor),
-            vec!["live_ancestor:18120", "mcp_sig:mcp-server-sqlite"],
+            vec!["live_ancestor:18120", "mcp_sig:mcp-remote"],
             74,
             11,
             vec![18180],
-            vec!["uvx", "python.exe"],
+            vec!["npx", "node.exe"],
             1_820,
-            "uvx mcp-server-sqlite --db-path ~/data/dev.db",
-            vec![],
+            "npx mcp-remote --port 35535",
+            vec![35535],
             None,
             None,
             false,
@@ -557,7 +557,7 @@ pub fn build_mock_snapshot() -> Snapshot {
         (
             21402,
             9931,
-            "mcp-sqlite (python.exe)",
+            "mcp-remote",
             AgentKind::OpenCode,
             170,
             185,
@@ -757,11 +757,11 @@ pub fn build_mock_snapshot() -> Snapshot {
             port: 35535,
             local_addr: "0.0.0.0".to_string(),
             protocol: "tcp".to_string(),
-            pid: 19480,
-            process_name: "ollama_llama_server".to_string(),
+            pid: 18192,
+            process_name: "mcp-remote".to_string(),
             exposed: true,
             owner_state: ProcessState::Active,
-            agent: AgentKind::Unknown,
+            agent: AgentKind::OpenCode,
         },
     ];
 
@@ -887,7 +887,7 @@ pub fn build_mock_snapshot() -> Snapshot {
             .to_string(),
         "STUCK-VRAM: llama3.2:8b (pid 19480) stuck in 'Stopping...' holding 1.4 GiB VRAM."
             .to_string(),
-        "EXPOSED PORT: 0.0.0.0:35535 (ollama_llama_server, pid 19480) is bound to all interfaces."
+        "EXPOSED PORT: 0.0.0.0:35535 (mcp-remote, pid 18192) is bound to all interfaces."
             .to_string(),
     ];
 
