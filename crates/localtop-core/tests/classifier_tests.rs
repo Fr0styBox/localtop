@@ -851,3 +851,19 @@ fn os_daemon_ports_filtered_and_exposed_warnings_scoped_to_ai_and_dev() {
         snap.warnings
     );
 }
+
+#[test]
+fn inherited_marker_or_missing_identity_cannot_authorize_reap() {
+    let mut generic = make_proc(200, 1, "python", Some("python report.py"), 42, 500);
+    generic.env_markers.push("CODEX_SESSION_ID".into());
+    let unknown = make_proc(201, 1, "node", Some("node mcp-server-filesystem"), 0, 500);
+    let procs = vec![generic, unknown];
+    let snapshot = build_snapshot(
+        &procs,
+        &procs,
+        &[],
+        &GpuSnapshot::default(),
+        &ReapConfig::default(),
+    );
+    assert!(snapshot.orphans.is_empty());
+}

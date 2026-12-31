@@ -196,7 +196,7 @@ fn read_env_markers_from_peb(handle: HANDLE, params_addr: u64) -> Vec<String> {
     else {
         return Vec::new();
     };
-    if env_ptr == 0 {
+    if env_ptr == 0 || env_ptr.checked_add(MAX_ENV_BYTES as u64).is_none() {
         return Vec::new();
     }
 
@@ -313,9 +313,10 @@ fn read_peb_details(handle: HANDLE) -> Option<PebDetails> {
 
     let params_addr = read_remote_u64(
         handle,
-        pbi.peb_base_address + PEB_PROCESS_PARAMETERS_OFFSET as u64,
+        pbi.peb_base_address
+            .checked_add(PEB_PROCESS_PARAMETERS_OFFSET as u64)?,
     )?;
-    if params_addr == 0 {
+    if params_addr == 0 || params_addr.checked_add(4096).is_none() {
         return None;
     }
 
@@ -451,17 +452,27 @@ pub fn current_process_identity(pid: u32) -> Option<ProcessIdentity> {
     })
 }
 
-pub fn terminate_pid(pid: u32) -> Result<(), String> {
+pub(super) fn terminate_checked(target: ProcessIdentity) -> Result<(), String> {
+    let pid = target.pid;
     if pid == 0 || pid == 4 {
         return Err(format!("refusing to terminate protected system PID {pid}"));
     }
-    let handle =
-        HandleGuard::new(unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid) }).ok_or_else(|| {
-            format!(
-                "OpenProcess(PROCESS_TERMINATE, {pid}) failed: {}",
-                std::io::Error::last_os_error()
-            )
-        })?;
+    let handle = HandleGuard::new(unsafe {
+        OpenProcess(
+            PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION,
+            0,
+            pid,
+        )
+    })
+    .ok_or_else(|| {
+        format!(
+            "OpenProcess(PROCESS_TERMINATE, {pid}) failed: {}",
+            std::io::Error::last_os_error()
+        )
+    })?;
+    if query_creation_time(handle.as_raw()) != Some(target.creation_time_raw) {
+        return Err("Process identity changed".into());
+    }
     let ok = unsafe { TerminateProcess(handle.as_raw(), 1) };
     if ok == 0 {
         Err(format!(

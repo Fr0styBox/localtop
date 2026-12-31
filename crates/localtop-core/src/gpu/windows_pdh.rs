@@ -101,20 +101,17 @@ mod win_impl {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
-    /// SAFETY: `ptr` must be null or point to a valid NUL-terminated UTF-16 string.
-    unsafe fn wide_ptr_to_string(ptr: *const u16) -> String {
-        if ptr.is_null() {
-            return String::new();
+    fn counter_name(buffer: &[u64], ptr: *const u16) -> Option<String> {
+        let offset = (ptr as usize).checked_sub(buffer.as_ptr() as usize)?;
+        if !offset.is_multiple_of(2) {
+            return None;
         }
-        let mut len = 0usize;
-        while unsafe { *ptr.add(len) } != 0 {
-            len += 1;
-            if len > 4096 {
-                break;
-            }
-        }
-        let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
-        String::from_utf16_lossy(slice)
+        // SAFETY: the initialized, aligned buffer is borrowed for the entire slice.
+        let units =
+            unsafe { std::slice::from_raw_parts(buffer.as_ptr().cast::<u16>(), buffer.len() * 4) };
+        let tail = units.get(offset / 2..)?;
+        let end = tail.iter().take(4096).position(|&x| x == 0)?;
+        Some(String::from_utf16_lossy(&tail[..end]))
     }
 
     fn read_counter_array(counter: isize) -> Result<Vec<(String, u64)>, String> {
@@ -193,7 +190,9 @@ mod win_impl {
                 let raw_val = unsafe { item.FmtValue.Anonymous.largeValue };
                 let bytes = raw_val.max(0) as u64;
                 // SAFETY: `szName` is either null or points into the trailing strings within `buffer`.
-                let name = unsafe { wide_ptr_to_string(item.szName) };
+                let Some(name) = counter_name(&buffer, item.szName) else {
+                    continue;
+                };
                 if !name.is_empty() {
                     results.push((name, bytes));
                 }

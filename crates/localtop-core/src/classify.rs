@@ -299,7 +299,7 @@ pub(crate) fn detect_mcp_signature(proc_info: &RawProcess) -> Option<String> {
     }
 
     // Cmdline package/flag signatures
-    let combined = format!("{norm} {cmd_lower}");
+    let combined = format!("{norm} {cmd_lower}").replace('\\', "/");
     if let Some(sig) = extract_token_after(&combined, "@modelcontextprotocol/server-") {
         return Some(format!("mcp:{sig}"));
     }
@@ -435,6 +435,7 @@ fn walk_ancestors(
             break;
         }
         if !visited.insert(parent.pid) {
+            live_protected_pid = Some(parent.pid);
             broken_reason = Some(format!("parent cycle detected at PID {}", parent.pid));
             break;
         }
@@ -688,8 +689,11 @@ pub fn build_snapshot(
     gpu: &GpuSnapshot,
     config: &ReapConfig,
 ) -> Snapshot {
-    let first_identities: HashSet<(u32, u64)> =
-        first.iter().map(|p| (p.pid, p.creation_time_raw)).collect();
+    let first_identities: HashSet<(u32, u64)> = first
+        .iter()
+        .filter(|p| !p.vm_read_denied && p.creation_time_raw != 0)
+        .map(|p| (p.pid, p.creation_time_raw))
+        .collect();
     let second_map: HashMap<u32, &RawProcess> = second.iter().map(|p| (p.pid, p)).collect();
     let mut children_map: HashMap<u32, Vec<u32>> = HashMap::new();
     for p in second {
@@ -1038,80 +1042,7 @@ pub fn build_snapshot(
             continue;
         }
 
-        // Case C: Orphaned agent worker with inherited agent env marker (even without explicit MCP keyword).
-        if has_env_marker && is_excluded.is_none() && walk.live_protected_pid.is_none() {
-            // Never reap `chrome-headless-shell` purely on env marker without explicit MCP sig.
-            if normalize_exe_name(&p.name) == "chrome-headless-shell" {
-                continue;
-            }
-            let wrapped = collapse_wrappers(
-                p,
-                &second_map,
-                &children_map,
-                &root_pids,
-                &systemd_user_pids,
-                &mut claimed_wrappers,
-            );
-            let mut all_pids = vec![p.pid];
-            all_pids.extend(&wrapped.wrapper_pids);
-            let (gpu_ded, gpu_shr, wddm_spill) = gpu_usage_for_pids(&all_pids, &gpu_map);
-            let node_ports = ports_for_pids(&all_pids, &port_map);
-
-            if p.age_secs < config.min_age_secs {
-                protected_map.entry(p.pid).or_insert(ProtectedSummary {
-                    pid: p.pid,
-                    name: p.name.clone(),
-                    reason: ProtectionReason::BelowMinAge,
-                    rss_bytes: p.rss_bytes.saturating_add(wrapped.extra_rss),
-                    ports: node_ports,
-                });
-                continue;
-            }
-            if !first_identities.contains(&(p.pid, p.creation_time_raw)) {
-                warnings.push(format!(
-                    "Skipped PID {} ({}): not stable across double snapshot",
-                    p.pid, p.name
-                ));
-                continue;
-            }
-
-            let agent = match detect_agent(p) {
-                AgentKind::Unknown => walk.inherited_agent,
-                a => a,
-            };
-            let mut evidence = Vec::new();
-            if let Some(reason) = walk.broken_reason {
-                evidence.push(reason);
-            }
-            for m in &p.env_markers {
-                evidence.push(format!("env marker: {m}"));
-            }
-            evidence.push(format!("age {}s >= {}s", p.age_secs, config.min_age_secs));
-            evidence.push("confirmed across 2 snapshots".to_string());
-
-            orphans.push(CollapsedNode {
-                pid: p.pid,
-                ppid: wrapped.outermost_ppid,
-                creation_time_raw: p.creation_time_raw,
-                display_name: p.name.clone(),
-                agent,
-                role: NodeRole::McpServer,
-                state: ProcessState::Orphan,
-                protection: None,
-                evidence,
-                rss_bytes: p.rss_bytes.saturating_add(wrapped.extra_rss),
-                swap_bytes: p.swap_bytes.saturating_add(wrapped.extra_swap),
-                wrapper_pids: wrapped.wrapper_pids,
-                wrapper_chain: wrapped.wrapper_chain,
-                age_secs: p.age_secs,
-                cmdline_preview: build_preview(p),
-                ports: node_ports,
-                gpu_dedicated_bytes: gpu_ded,
-                gpu_shared_bytes: gpu_shr,
-                wddm_spill,
-                children: Vec::new(),
-            });
-        }
+        // A session marker alone is inherited by unrelated tools and cannot justify reaping.
     }
 
     // Duplicate detection across distinct live sessions.

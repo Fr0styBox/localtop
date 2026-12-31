@@ -41,10 +41,12 @@ See what coding agents, collapsed MCP wrapper trees, listening ports, WSL2 `vmme
 2. **Immutable exclusions:** Editors (`code`), browsers (`chrome`, `msedge`, `firefox`, `brave`, `safari`), terminals, databases (`postgres`, `mysqld`, `redis-server`), `docker`/`dockerd`, `ollama`/`llama-server`, OS services, and `vmmem`/`vmmemwsl` are never candidates.
 3. **Access-denied fail-closed:** Processes where `vm_read_denied == true` (e.g., sandbox services) are always protected.
 4. **Dead or reparented parent:** Parent is missing, reparented to PID 1 / `systemd --user`, or recycled (`parent.creation_time_raw > child.creation_time_raw`).
-5. **Explicit signature:** Command line matches a known MCP/agent worker signature or inherits a known agent session marker key name. Generic `node`/`python` processes are never reaped.
+5. **Explicit signature:** A known executable or command-line signature is required. Inherited environment markers alone never qualify. Generic `node`/`python` processes are never reaped.
 6. **Minimum age gate:** Default `90s` (`--min-age`).
 7. **Double-snapshot confirmation:** Identical `(pid, creation_time_raw)` across two snapshots.
 8. **Anti-TOCTOU termination:** Before terminating, `(pid, creation_time_raw)` and immutable exclusions are re-queried. If both `--dry-run` and `--apply` are passed to `reap`, `--dry-run` wins.
+
+Wrapper PIDs are displayed for context and excluded from automatic termination. Windows checks the creation time on the termination handle. Linux requires pidfd support. macOS uses second-resolution start times and a separate signal call, leaving a PID reuse window. Review the dry run before applying.
 
 ## Honest Limits
 

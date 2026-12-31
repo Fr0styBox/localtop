@@ -62,36 +62,63 @@ pub fn current_process_identity(pid: u32) -> Option<ProcessIdentity> {
     }
 }
 
-/// Terminate a single PID using native OS APIs (no shellouts).
-pub fn terminate_pid(pid: u32) -> Result<(), String> {
+/// Bind termination to the checked identity wherever the OS supports it.
+pub(crate) fn terminate_checked(target: ProcessIdentity) -> Result<(), String> {
+    let pid = target.pid;
+    if pid <= 1
+        || pid > i32::MAX as u32
+        || target.creation_time_raw == 0
+        || pid == std::process::id()
+    {
+        return Err(format!("refusing to terminate PID {pid}"));
+    }
     #[cfg(windows)]
     {
-        windows::terminate_pid(pid)
+        windows::terminate_checked(target)
     }
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     {
-        terminate_pid_unix(pid)
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        // SAFETY: pid is positive. Successful pidfd_open returns a new owned descriptor.
+        let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as i32, 0u32) };
+        if raw < 0 {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        let fd = unsafe { OwnedFd::from_raw_fd(raw as i32) };
+        if current_process_identity(pid) != Some(target) {
+            return Err("Process identity changed".into());
+        }
+        // SAFETY: fd stays open for this call and null siginfo requests the default.
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_pidfd_send_signal,
+                fd.as_raw_fd(),
+                libc::SIGTERM,
+                std::ptr::null::<libc::siginfo_t>(),
+                0u32,
+            )
+        };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error().to_string())
+        }
     }
-    #[cfg(not(any(windows, unix)))]
+    #[cfg(target_os = "macos")]
     {
-        let _ = pid;
-        Err("unsupported platform".to_string())
+        if current_process_identity(pid) != Some(target) {
+            return Err("Process identity changed".into());
+        }
+        // SAFETY: only positive process IDs are permitted, never process groups.
+        if unsafe { libc::kill(pid as i32, libc::SIGTERM) } == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error().to_string())
+        }
     }
-}
-
-#[cfg(unix)]
-fn terminate_pid_unix(pid: u32) -> Result<(), String> {
-    if pid <= 1 {
-        return Err(format!("refusing to terminate protected PID {pid}"));
-    }
-    let rc = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
-    if rc == 0 {
-        Ok(())
-    } else {
-        Err(format!(
-            "kill({pid}, SIGTERM) failed: {}",
-            std::io::Error::last_os_error()
-        ))
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    {
+        Err("unsupported platform".into())
     }
 }
 

@@ -38,14 +38,15 @@ pub fn collect_ollama(processes: &[RawProcess]) -> (bool, Vec<OllamaModelInfo>) 
 /// timeout, or malformed JSON.
 pub fn collect_ollama_at(url: &str, processes: &[RawProcess]) -> (bool, Vec<OllamaModelInfo>) {
     let agent = ureq::AgentBuilder::new()
+        .redirects(0)
         .timeout_connect(OLLAMA_TIMEOUT)
         .timeout_read(OLLAMA_TIMEOUT)
         .timeout(OLLAMA_TIMEOUT)
         .build();
 
     let response = match agent.get(url).call() {
-        Ok(resp) => resp,
-        Err(_) => return (false, Vec::new()),
+        Ok(resp) if resp.status() == 200 => resp,
+        _ => return (false, Vec::new()),
     };
 
     let body = match response.into_string() {
