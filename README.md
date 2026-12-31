@@ -57,29 +57,13 @@ See what coding agents, collapsed MCP wrapper trees, listening ports, WSL2 `vmme
 
 ## Install
 
-Build from source today:
+With Rust and Git installed and access to [jaimecab/localtop](https://github.com/jaimecab/localtop), run:
 
 ```sh
-cargo build --release -p localtop-cli
-```
-
-Planned post-release channels (available after the first tagged `v*` release):
-
-```sh
-# Cargo
-cargo install localtop-cli
-
-# Homebrew (post-release)
-brew install localtop/tap/localtop
-
-# Winget (post-release)
-winget install localtop.localtop
-
-# Shell installer (post-release)
-curl -fsSL https://github.com/localtop/localtop/releases/latest/download/install.sh | sh
-
-# PowerShell installer (post-release)
-irm https://github.com/localtop/localtop/releases/latest/download/install.ps1 | iex
+git clone https://github.com/jaimecab/localtop.git
+cd localtop
+cargo install --locked --path crates/localtop-cli
+localtop --mock
 ```
 
 ## Usage

@@ -3,11 +3,12 @@ members = ["crates/localtop-core", "crates/localtop-cli"]
 resolver = "2"
 
 [workspace.package]
+authors = ["jaimecab"]
 version = "0.1.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 description = "Cross-platform local AI stack resource monitor and safe orphan MCP reaper"
-repository = "https://github.com/localtop/localtop"
+repository = "https://github.com/jaimecab/localtop"
 
 [profile.release]
 opt-level = "z"
