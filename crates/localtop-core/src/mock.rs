@@ -637,6 +637,7 @@ pub fn build_mock_snapshot() -> Snapshot {
                     None,
                     vec![
                         "dead_parent",
+                        "agent_session_marker",
                         "mcp_signature_match",
                         "double_snapshot_confirmed",
                         "age>=90s",

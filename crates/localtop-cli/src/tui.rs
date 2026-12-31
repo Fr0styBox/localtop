@@ -335,10 +335,10 @@ impl AppState {
                 | KeyCode::Char('q')
                 | KeyCode::Char('d')
                 | KeyCode::Char('?') => self.modal = ModalState::None,
-                KeyCode::Char('X') if self.modal == ModalState::DryRun => {
-                    if !self.snapshot.orphans.is_empty() {
-                        self.modal = ModalState::ConfirmReapOrphans;
-                    }
+                KeyCode::Char('X')
+                    if self.modal == ModalState::DryRun && !self.snapshot.orphans.is_empty() =>
+                {
+                    self.modal = ModalState::ConfirmReapOrphans;
                 }
                 _ => {}
             },
@@ -1053,7 +1053,7 @@ fn centered_rect(area: Rect, pct_x: u16, pct_y: u16) -> Rect {
 }
 
 fn render_dry_run_modal(f: &mut Frame, area: Rect, app: &AppState) {
-    let popup = centered_rect(area, 86, 80);
+    let popup = centered_rect(area, 94, 90);
     f.render_widget(Clear, popup);
 
     let plan = app.dry_run_plan();
@@ -1062,7 +1062,12 @@ fn render_dry_run_modal(f: &mut Frame, area: Rect, app: &AppState) {
             format!(
                 "Candidates: {}  |  Reclaimable: {}  |  Protected: {}",
                 plan.candidates.len(),
-                fmt_bytes(plan.reclaimed_bytes),
+                fmt_bytes(
+                    plan.candidates
+                        .iter()
+                        .map(|c| c.rss_bytes.saturating_add(c.swap_bytes))
+                        .sum()
+                ),
                 plan.protected.len()
             ),
             Style::default()
@@ -1071,7 +1076,11 @@ fn render_dry_run_modal(f: &mut Frame, area: Rect, app: &AppState) {
         )]),
         Line::from(""),
         Line::from(Span::styled(
-            "ORPHAN CANDIDATES (origin proof):",
+            if app.mock_mode {
+                "ORPHAN CANDIDATES   dead parent + MCP signature + session marker + age >= 90s + 2 snapshots"
+            } else {
+                "ORPHAN CANDIDATES (origin proof):"
+            },
             Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
         )),
     ];
@@ -1082,7 +1091,33 @@ fn render_dry_run_modal(f: &mut Frame, area: Rect, app: &AppState) {
             Style::default().fg(Color::DarkGray),
         )));
     } else {
-        for cand in plan.candidates.iter().take(6) {
+        let capacity = (popup.height as usize).saturating_sub(10 + plan.protected.len().min(6));
+        for cand in plan.candidates.iter().take(capacity) {
+            if app.mock_mode {
+                if let Some(node) = app
+                    .snapshot
+                    .orphans
+                    .iter()
+                    .find(|n| n.pid == cand.identity.pid)
+                {
+                    lines.push(Line::from(vec![
+                        Span::styled(
+                            format!("  {} {:<29} ", node.pid, node.display_name),
+                            Style::default().fg(Color::Red),
+                        ),
+                        Span::styled(
+                            format!("{:>8}  ", fmt_bytes(node.rss_bytes + node.swap_bytes)),
+                            Style::default().fg(Color::Yellow),
+                        ),
+                        Span::raw(format!(
+                            "{:<26} {}",
+                            fmt_wrapper_chain(&node.wrapper_chain),
+                            fmt_age(node.age_secs)
+                        )),
+                    ]));
+                    continue;
+                }
+            }
             let proof = if cand.evidence.is_empty() {
                 "verified orphan".to_string()
             } else {
@@ -1115,7 +1150,12 @@ fn render_dry_run_modal(f: &mut Frame, area: Rect, app: &AppState) {
     for p in plan.protected.iter().take(6) {
         lines.push(Line::from(vec![
             Span::styled(
-                format!("  [PROTECTED] {} (PID {}) — ", p.name, p.pid),
+                format!(
+                    "  [PROTECTED] {} {} (PID {}) — ",
+                    p.name,
+                    fmt_ports(&p.ports),
+                    p.pid
+                ),
                 Style::default().fg(Color::Green),
             ),
             Span::styled(reason_label(&p.reason), Style::default().fg(Color::Gray)),
@@ -1241,7 +1281,7 @@ fn render_confirm_reap_modal(f: &mut Frame, area: Rect, app: &AppState) {
         )),
         Line::from(""),
         Line::from(Span::styled(
-            "[y] Reap verified orphans    [Esc/n] Cancel",
+            "[Enter/y] Reap verified orphans    [Esc/n] Cancel",
             Style::default()
                 .fg(Color::Yellow)
                 .add_modifier(Modifier::BOLD),
@@ -1363,10 +1403,14 @@ pub fn run_tui(mock_mode: bool, interval_ms: u64, min_age_secs: u64) -> io::Resu
     loop {
         guard.terminal.draw(|f| render_frame(f, &app))?;
 
-        let timeout = app
-            .interval
-            .saturating_sub(app.last_refresh.elapsed())
-            .min(Duration::from_millis(200));
+        let poll_limit = Duration::from_millis(200);
+        let timeout = if app.mock_mode || app.modal != ModalState::None {
+            poll_limit
+        } else {
+            app.interval
+                .saturating_sub(app.last_refresh.elapsed())
+                .min(poll_limit)
+        };
         if event::poll(timeout)? {
             if let Event::Key(key) = event::read()? {
                 app.handle_key(key);

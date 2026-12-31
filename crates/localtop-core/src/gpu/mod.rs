@@ -30,7 +30,10 @@ pub fn collect_gpu(processes: &[RawProcess], wddm_spill_threshold_bytes: u64) ->
     #[cfg(target_os = "macos")]
     let (devices, per_process) = {
         let _ = wddm_spill_threshold_bytes;
-        (macos::collect_macos_gpu(), Vec::new())
+        (
+            macos::collect_macos_gpu(),
+            Vec::<crate::model::GpuProcessUsage>::new(),
+        )
     };
 
     #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]

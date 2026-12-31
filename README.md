@@ -81,7 +81,7 @@ localtop --mock
 localtop --once
 localtop --mock --once
 
-# Schema-versioned JSON snapshot
+# JSON snapshot (schema_version = 1)
 localtop --json
 localtop --mock --json
 
