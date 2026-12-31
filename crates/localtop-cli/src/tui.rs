@@ -426,10 +426,11 @@ fn accumulate_tree_kpis(
     dup_mcp: &mut usize,
     vmmem: &mut u64,
 ) {
-    *rss = rss.saturating_add(node.rss_bytes);
-    *swap = swap.saturating_add(node.swap_bytes);
     if node.role == NodeRole::WslVm {
         *vmmem = vmmem.saturating_add(node.rss_bytes.saturating_add(node.swap_bytes));
+    } else {
+        *rss = rss.saturating_add(node.rss_bytes);
+        *swap = swap.saturating_add(node.swap_bytes);
     }
     if node.role == NodeRole::McpServer {
         match node.state {
@@ -1697,6 +1698,33 @@ mod tests {
             out.push('\n');
         }
         out
+    }
+
+    #[test]
+    fn mock_dashboard_and_reap_totals() {
+        let mut app = AppState::new(
+            localtop_core::collect_mock_snapshot(),
+            true,
+            ReapConfig::default(),
+            1000,
+        );
+        let mut term = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        term.draw(|f| render_frame(f, &app)).unwrap();
+        let text = buffer_text(&term);
+        assert!(text.contains("more") && text.contains("mcp-remote"));
+        assert_eq!(text.matches("WDDM SPILL").count(), 1);
+        assert!(text.contains("PID 19204"));
+        assert_eq!(term.backend().buffer()[(17, 4)].fg, Color::White);
+        app.snapshot.ports.last_mut().unwrap().process_name =
+            "long_process_name_for_truncation".into();
+        term.draw(|f| render_frame(f, &app)).unwrap();
+        assert!(buffer_text(&term).contains("\u{2026} EXPOSED"));
+        let k = &app.snapshot.kpis;
+        let expected = k.total_ai_rss_bytes + k.total_ai_swap_bytes - k.orphan_reclaimable_bytes;
+        app.execute_reap_orphans();
+        let k = &app.snapshot.kpis;
+        assert_eq!(k.total_ai_rss_bytes + k.total_ai_swap_bytes, expected);
+        assert_eq!(k.orphan_mcp_count, 0);
     }
 
     #[test]

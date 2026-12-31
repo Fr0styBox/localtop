@@ -179,8 +179,11 @@ fn read_remote_unicode_string(handle: HANDLE, field_addr: u64, max_bytes: usize)
 
     let data = read_remote_bytes(handle, buffer, length)?;
     let units: Vec<u16> = data
-        .chunks_exact(2)
-        .map(|c| u16::from_ne_bytes([c[0], c[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .copied()
+        .map(u16::from_ne_bytes)
         .collect();
     let s = String::from_utf16_lossy(&units);
     let trimmed = s.trim_end_matches('\0');
@@ -246,8 +249,8 @@ fn read_env_markers_from_peb(handle: HANDLE, params_addr: u64) -> Vec<String> {
 
 fn has_double_utf16_nul(bytes: &[u8]) -> bool {
     let mut prev_zero = false;
-    for pair in bytes.chunks_exact(2) {
-        let unit = u16::from_ne_bytes([pair[0], pair[1]]);
+    for &pair in bytes.as_chunks::<2>().0 {
+        let unit = u16::from_ne_bytes(pair);
         if unit == 0 {
             if prev_zero {
                 return true;
@@ -263,8 +266,8 @@ fn has_double_utf16_nul(bytes: &[u8]) -> bool {
 fn extract_env_markers_from_utf16_block(bytes: &[u8]) -> Vec<String> {
     let mut keys = Vec::new();
     let mut cur = Vec::new();
-    for pair in bytes.chunks_exact(2) {
-        let unit = u16::from_ne_bytes([pair[0], pair[1]]);
+    for &pair in bytes.as_chunks::<2>().0 {
+        let unit = u16::from_ne_bytes(pair);
         if unit == 0 {
             if cur.is_empty() {
                 break;

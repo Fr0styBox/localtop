@@ -557,7 +557,7 @@ pub fn build_mock_snapshot() -> Snapshot {
         (
             21402,
             9931,
-            "mcp-remote",
+            "mcp-sqlite (python.exe)",
             AgentKind::OpenCode,
             170,
             185,

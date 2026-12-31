@@ -1,5 +1,7 @@
 # localtop
 
+![localtop mock demo showing 14 orphan MCP processes, a dry run and simulated cleanup from 7.7 to 2.1 GiB](docs/localtop.gif)
+
 A cross-platform, single-binary (`< 5 MB`, no `tokio`, zero shellouts) daily **local AI resource control plane** for macOS, Linux, and Windows, with a fail-closed `reap` subcommand for verified orphan MCP cleanup.
 
 See what coding agents, collapsed MCP wrapper trees, listening ports, WSL2 `vmmem`, GPU VRAM/WDDM spill, and Ollama runners are actually consuming on your machine right now — and safely clean up orphaned MCP workers without killing live sessions.
