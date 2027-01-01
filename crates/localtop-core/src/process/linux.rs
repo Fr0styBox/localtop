@@ -141,15 +141,17 @@ impl std::fmt::Display for ContainerRuntime {
     }
 }
 
-fn is_hex_id(s: &str) -> bool {
-    !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+/// Cgroup paths use full-length 64-character hex container IDs. Shorter hex
+/// strings (for example `docker-a.scope`) are systemd unit names, not containers.
+fn is_container_id(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-fn is_scoped_hex_id(segment: &str, prefix: &str, suffix: &str) -> bool {
+fn is_scoped_container_id(segment: &str, prefix: &str, suffix: &str) -> bool {
     segment
         .strip_prefix(prefix)
         .and_then(|rest| rest.strip_suffix(suffix))
-        .map(is_hex_id)
+        .map(is_container_id)
         .unwrap_or(false)
 }
 
@@ -162,19 +164,19 @@ fn runtime_candidates_in_path(path: &str) -> [bool; 3] {
     let mut candidates = [false; 3];
 
     for (index, segment) in segments.iter().enumerate() {
-        if *segment == "kubepods"
-            || segment.starts_with("kubepods-")
-            || segment.starts_with("kubepods.")
-        {
+        let is_kubepods_slice = *segment == "kubepods"
+            || *segment == "kubepods.slice"
+            || (segment.starts_with("kubepods-") && segment.ends_with(".slice"));
+        if is_kubepods_slice {
             candidates[2] = true;
         }
-        if is_scoped_hex_id(segment, "docker-", ".scope") {
+        if is_scoped_container_id(segment, "docker-", ".scope") {
             candidates[0] = true;
         }
-        if is_scoped_hex_id(segment, "libpod-", ".scope") {
+        if is_scoped_container_id(segment, "libpod-", ".scope") {
             candidates[1] = true;
         }
-        if index > 0 && segments[index - 1] == "docker" && is_hex_id(segment) {
+        if index > 0 && segments[index - 1] == "docker" && is_container_id(segment) {
             candidates[0] = true;
         }
     }

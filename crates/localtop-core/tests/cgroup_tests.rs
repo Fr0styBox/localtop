@@ -92,6 +92,17 @@ fn regular_user_session_and_systemd_service_return_none() {
 }
 
 #[test]
+fn kubepods_service_and_short_hex_scopes_return_none() {
+    for input in [
+        "0::/system.slice/kubepods-helper.service",
+        "0::/system.slice/docker-a.scope",
+        "0::/machine.slice/libpod-f.scope",
+    ] {
+        assert_eq!(parse_cgroup_runtime(input), None, "input: {input:?}");
+    }
+}
+
+#[test]
 fn ambiguous_runtime_markers_return_none() {
     assert_eq!(
         parse_cgroup_runtime(&format!(
